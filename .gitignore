@@ -1,0 +1,6 @@
+.DS_Store
+*.swp
+*~
+.env
+*.log
+node_modules/
