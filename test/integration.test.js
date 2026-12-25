@@ -13,6 +13,7 @@ import {
   npmInstallScriptFlags,
 } from "../lib/version.js";
 import { findStage2Installer } from "../dist/runit.js";
+import { resolveSafeOutboundFile } from "../dist/outbound.js";
 import { runHardenAudit } from "../lib/harden.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -77,6 +78,28 @@ test("harden validates secondaryFrom E.164 format when configured", () => {
     const r = runHardenAudit({ home, stateDir, checkLiveDaemons: false, checkRootAndroid: false });
     assert.ok(r.checks.some((c) => c.id === "sms-secondary-from" && c.status === "fail"));
   } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("resolveSafeOutboundFile allows staged inbound-termux-sms dir and rejects outside paths", () => {
+  const prevState = process.env.OPENCLAW_TERMUX_STATE_DIR;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "oc-int-send-"));
+  try {
+    const stateDir = path.join(home, ".openclaw");
+    const stagedDir = path.join(stateDir, "media", "inbound-termux-sms");
+    fs.mkdirSync(stagedDir, { recursive: true, mode: 0o700 });
+    const good = path.join(stagedDir, "sample.png");
+    fs.writeFileSync(good, "png");
+    const bad = path.join(home, "outside.png");
+    fs.writeFileSync(bad, "png");
+    process.env.OPENCLAW_TERMUX_STATE_DIR = stateDir;
+
+    assert.equal(resolveSafeOutboundFile(good, {}), fs.realpathSync(good));
+    assert.throws(() => resolveSafeOutboundFile(bad, {}), /outside permitted sendRoots/);
+  } finally {
+    if (prevState === undefined) delete process.env.OPENCLAW_TERMUX_STATE_DIR;
+    else process.env.OPENCLAW_TERMUX_STATE_DIR = prevState;
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

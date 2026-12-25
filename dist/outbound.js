@@ -57,9 +57,14 @@ export function resolveSafeOutboundFile(filePath, pluginCfg = {}) {
     throw new Error(`termux_mms_send: regular file not found (symlinks refused): ${resolved}`);
   }
   const realFile = fs.realpathSync(resolved);
+  const stateDir =
+    process.env.OPENCLAW_TERMUX_STATE_DIR ||
+    process.env.OPENCLAW_STATE_DIR ||
+    path.join(os.homedir(), ".openclaw");
   const defaultRoots = [
     resolveProfileWorkspace(),
     path.join(os.homedir(), ".termux-sms/media"),
+    path.join(stateDir, "media", "inbound-termux-sms"),
   ];
   const roots = pluginCfg.sendRoots
     ? String(pluginCfg.sendRoots).split(":").map((s) => s.trim()).filter(Boolean)
