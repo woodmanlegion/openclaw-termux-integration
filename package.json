@@ -1,0 +1,57 @@
+{
+  "name": "openclaw-termux-integration",
+  "version": "0.3.0",
+  "description": "Unified cleanroom Android/Termux hosting package for OpenClaw: Termux + runit/sv prep, zero-dep patch engine & probes, OpenClaw supervisor/SMS plugin, and shared-loopback hardening CLI",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "bin": {
+    "openclaw-termux": "./bin/openclaw-termux",
+    "openclaw-termux-1-prep": "./bin/openclaw-termux-1-prep",
+    "openclaw-termux-install": "./bin/openclaw-termux-install",
+    "openclaw-termux-upgrade": "./bin/openclaw-termux-upgrade",
+    "openclaw-termux-harden": "./bin/openclaw-termux-harden",
+    "termux-sms-channel-handler": "./bin/termux-sms-channel-handler"
+  },
+  "files": [
+    "openclaw.plugin.json",
+    "bin/",
+    "lib/",
+    "patches/",
+    "dist/",
+    "eavesdrop/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "peerDependencies": {
+    "openclaw": ">=2026.11.13"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "pack:check": "npm pack --dry-run",
+    "plugin:validate": "openclaw plugins validate --root . --entry ./dist/index.js"
+  },
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "channel": {
+      "id": "termux-sms-channel",
+      "label": "SMS/MMS",
+      "selectionLabel": "SMS/MMS (Termux)",
+      "detailLabel": "Termux SMS/MMS",
+      "markdownCapable": false
+    },
+    "compat": {
+      "pluginApi": ">=2026.11.13",
+      "minGatewayVersion": "2026.11.13"
+    },
+    "build": {
+      "openclawVersion": "2026.12.20",
+      "pluginSdkVersion": "2026.12.20"
+    }
+  }
+}

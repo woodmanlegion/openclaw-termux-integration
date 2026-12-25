@@ -1,0 +1,249 @@
+#!/usr/bin/env node
+/**
+ * openclaw-termux-install — Phase 2 CLI: OpenClaw installation, audited Android patches,
+ * post-patch behavioural probes, and external-supervisor environment helper.
+ *
+ * Commands:
+ *   install [--version <ver> | --channel <stable|beta|extended-stable>] [--dry-run] [--include-optional] [--no-strict]
+ *   patch [name ...] [--dry-run] [--include-optional] [--no-strict] [--pkg-root <path>] [--json]
+ *   probe [--pkg-root <path>] [--json]
+ *   env [--write] [--dry-run] [--env-file <path>]
+ *   status [--pkg-root <path>] [--json]
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { isReceiptFresh, readReceipt, runPatches } from "../lib/patch-engine.js";
+import { runBehaviouralProbes } from "../lib/probes.js";
+import { npmInstallScriptFlags, resolveChannelTag } from "../lib/version.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const PATCHES_DIR = path.join(REPO_ROOT, "patches");
+
+const DEFAULT_PREFIX = process.env.PREFIX || "/data/data/com.termux/files/usr";
+const DEFAULT_HOME = process.env.HOME || "/data/data/com.termux/files/home";
+
+function defaultPkgRoot(prefix = DEFAULT_PREFIX) {
+  return process.env.OPENCLAW_PKG_ROOT || path.join(prefix, "lib", "node_modules", "openclaw");
+}
+
+function defaultEnvFile() {
+  const stateDir = process.env.OPENCLAW_TERMUX_STATE_DIR || path.join(DEFAULT_HOME, ".openclaw");
+  return path.join(stateDir, ".env");
+}
+
+function parseFlags(argv) {
+  const positional = [];
+  const flags = {
+    dryRun: false,
+    json: false,
+    strict: true,
+    includeOptional: false,
+    write: false,
+    version: null,
+    channel: "stable",
+    pkgRoot: defaultPkgRoot(),
+    prefix: DEFAULT_PREFIX,
+    envFile: defaultEnvFile(),
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--dry-run") flags.dryRun = true;
+    else if (a === "--json") flags.json = true;
+    else if (a === "--no-strict") flags.strict = false;
+    else if (a === "--strict") flags.strict = true;
+    else if (a === "--include-optional") flags.includeOptional = true;
+    else if (a === "--write") flags.write = true;
+    else if (a === "--version" && argv[i + 1]) flags.version = argv[++i];
+    else if (a === "--channel" && argv[i + 1]) flags.channel = argv[++i];
+    else if (a === "--pkg-root" && argv[i + 1]) flags.pkgRoot = path.resolve(argv[++i]);
+    else if (a === "--prefix" && argv[i + 1]) flags.prefix = path.resolve(argv[++i]);
+    else if (a === "--env-file" && argv[i + 1]) flags.envFile = path.resolve(argv[++i]);
+    else if (a === "-h" || a === "--help") flags.help = true;
+    else if (a.startsWith("-")) throw new Error(`Unknown option: ${a}`);
+    else positional.push(a);
+  }
+  return { positional, flags };
+}
+
+function printHelp() {
+  console.log(`Usage: openclaw-termux-install <command> [options]
+
+Commands:
+  install   Install OpenClaw (npm >= 12 --allow-scripts=openclaw), apply patches, write env, run probes
+  patch     Audit/apply Android compatibility patches to dist/ (--dry-run is strictly non-mutating)
+  probe     Run post-patch behavioural probes against installed OpenClaw
+  env       Show or write standardized external-supervisor env defaults (--write)
+  status    Show installed version, patch receipt freshness, and env check
+
+Options:
+  --dry-run             Preview changes without modifying files
+  --version <ver>       Install exact OpenClaw version (install only)
+  --channel <name>      stable | beta | extended-stable (default: stable)
+  --pkg-root <path>     Override OpenClaw package root
+  --prefix <path>       Override Termux PREFIX
+  --env-file <path>     Override ~/.openclaw/.env target
+  --include-optional    Include optional patches (e.g. oom-score)
+  --no-strict           Warn instead of failing on unrecognized call sites
+  --json                Emit JSON output (patch, probe, status)`);
+}
+
+function requiredEnvEntries(prefix) {
+  return {
+    OPENCLAW_SUPERVISOR_MODE: "external",
+    OPENCLAW_SERVICE_REPAIR_POLICY: "external",
+    OPENCLAW_CHILD_OOM_SCORE_ADJ: "0",
+    TMPDIR: path.join(prefix, "tmp"),
+  };
+}
+
+function ensureEnvDefaults({ envFile, prefix, dryRun }) {
+  const desired = requiredEnvEntries(prefix);
+  const existing = fs.existsSync(envFile) ? fs.readFileSync(envFile, "utf8") : "";
+  const presentKeys = new Set();
+  for (const line of existing.split(/\r?\n/)) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=/);
+    if (m) presentKeys.add(m[1]);
+  }
+  const missing = Object.entries(desired).filter(([k]) => !presentKeys.has(k));
+  if (missing.length === 0) {
+    return { envFile, changed: false, addedKeys: [] };
+  }
+  if (!dryRun) {
+    const dir = path.dirname(envFile);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const sep = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+    const block = missing.map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
+    fs.writeFileSync(envFile, existing + sep + block, { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(envFile, 0o600);
+  }
+  return { envFile, changed: true, addedKeys: missing.map(([k]) => k) };
+}
+
+async function cmdInstall(flags) {
+  const tag = flags.version || resolveChannelTag(flags.channel);
+  const spec = `openclaw@${tag}`;
+  const npmVersion = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+  const scriptFlags = npmInstallScriptFlags(npmVersion);
+  const args = ["install", "-g", "--prefix", flags.prefix, ...scriptFlags, spec];
+
+  console.log(`[install] npm=${npmVersion} target=${spec} dryRun=${flags.dryRun}`);
+  console.log(`[install] command: npm ${args.join(" ")}`);
+  if (!flags.dryRun) {
+    execFileSync("npm", args, {
+      stdio: "inherit",
+      env: { ...process.env, TMPDIR: path.join(flags.prefix, "tmp") },
+    });
+  }
+
+  const patchRes = await runPatches({
+    distDir: path.join(flags.pkgRoot, "dist"),
+    patchesDir: PATCHES_DIR,
+    includeOptional: flags.includeOptional,
+    dryRun: flags.dryRun,
+    strict: flags.strict,
+  });
+  if (!patchRes.ok) process.exit(1);
+
+  const envRes = ensureEnvDefaults({ envFile: flags.envFile, prefix: flags.prefix, dryRun: flags.dryRun });
+  console.log(
+    `[env] ${envRes.changed ? (flags.dryRun ? "would add" : "added") + ": " + envRes.addedKeys.join(", ") : "all required keys present"} (${envRes.envFile})`
+  );
+
+  if (!flags.dryRun) {
+    const probeRes = await runBehaviouralProbes({ pkgRoot: flags.pkgRoot, prefix: flags.prefix });
+    for (const p of probeRes.results) {
+      console.log(`[probe] ${p.ok ? "PASS" : "FAIL"} ${p.id}: ${p.detail}`);
+    }
+    if (!probeRes.ok) process.exit(1);
+  }
+}
+
+async function cmdPatch(onlyNames, flags) {
+  const res = await runPatches({
+    distDir: path.join(flags.pkgRoot, "dist"),
+    patchesDir: PATCHES_DIR,
+    onlyNames,
+    includeOptional: flags.includeOptional,
+    dryRun: flags.dryRun,
+    strict: flags.strict,
+    log: flags.json ? () => {} : (m) => console.log(m),
+  });
+  if (flags.json) {
+    console.log(JSON.stringify(res, null, 2));
+  }
+  if (!res.ok) process.exit(1);
+}
+
+async function cmdProbe(flags) {
+  const res = await runBehaviouralProbes({ pkgRoot: flags.pkgRoot, prefix: flags.prefix });
+  if (flags.json) {
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    for (const p of res.results) {
+      console.log(`[probe] ${p.ok ? "PASS" : "FAIL"} ${p.id}: ${p.detail}`);
+    }
+  }
+  if (!res.ok) process.exit(1);
+}
+
+function cmdEnv(flags) {
+  if (flags.write) {
+    const r = ensureEnvDefaults({ envFile: flags.envFile, prefix: flags.prefix, dryRun: flags.dryRun });
+    console.log(JSON.stringify(r, null, 2));
+    return;
+  }
+  const desired = requiredEnvEntries(flags.prefix);
+  console.log(`Target env file: ${flags.envFile}`);
+  for (const [k, v] of Object.entries(desired)) {
+    console.log(`${k}=${v}`);
+  }
+}
+
+function cmdStatus(flags) {
+  let version = null;
+  try {
+    version = JSON.parse(fs.readFileSync(path.join(flags.pkgRoot, "package.json"), "utf8")).version;
+  } catch {}
+  const fresh = isReceiptFresh(flags.pkgRoot);
+  const receipt = readReceipt(flags.pkgRoot);
+  const out = {
+    pkgRoot: flags.pkgRoot,
+    openclawVersion: version,
+    receiptFresh: fresh.ok,
+    receiptReason: fresh.reason || null,
+    receiptAppliedAt: receipt?.appliedAt || null,
+    patches: receipt?.patches || [],
+  };
+  if (flags.json) {
+    console.log(JSON.stringify(out, null, 2));
+  } else {
+    console.log(`pkgRoot: ${out.pkgRoot}`);
+    console.log(`openclawVersion: ${out.openclawVersion || "not installed"}`);
+    console.log(`patchReceipt: ${out.receiptFresh ? "fresh (" + out.receiptAppliedAt + ")" : "stale/missing (" + out.receiptReason + ")"}`);
+  }
+}
+
+async function main() {
+  const { positional, flags } = parseFlags(process.argv.slice(2));
+  const [cmd = "help", ...rest] = positional;
+  if (flags.help || cmd === "help") {
+    printHelp();
+    return;
+  }
+  if (cmd === "install") await cmdInstall(flags);
+  else if (cmd === "patch") await cmdPatch(rest, flags);
+  else if (cmd === "probe") await cmdProbe(flags);
+  else if (cmd === "env") cmdEnv(flags);
+  else if (cmd === "status") cmdStatus(flags);
+  else throw new Error(`Unknown command: ${cmd} (try --help)`);
+}
+
+main().catch((err) => {
+  console.error(`[openclaw-termux-install] ERROR: ${err.message}`);
+  process.exit(1);
+});

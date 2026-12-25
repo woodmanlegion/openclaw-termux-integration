@@ -1,0 +1,115 @@
+{
+  "id": "openclaw-termux-plugin",
+  "name": "Termux Supervisor & SMS/MMS",
+  "description": "Termux runit external supervisor (`openclaw termux ...`), native Android SIM SMS/MMS channel (local or SSH transport), live `/eavesdrop` viewer, and `termux_mms_send` tool.",
+  "channels": [
+    "termux-sms-channel"
+  ],
+  "cliCommands": [
+    {
+      "name": "termux",
+      "description": "Manage Termux runit services, boot hooks, diagnostics, and SMS/MMS channel",
+      "hasSubcommands": true
+    }
+  ],
+  "contracts": {
+    "tools": [
+      "termux_mms_send"
+    ]
+  },
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "prefix": {
+        "type": "string",
+        "description": "Termux PREFIX override (default: /data/data/com.termux/files/usr)"
+      },
+      "sendRoots": {
+        "type": "string",
+        "description": "Colon-separated local directory roots permitted for termux_mms_send"
+      }
+    }
+  },
+  "channelConfigs": {
+    "termux-sms-channel": {
+      "schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "Set by 'openclaw termux sms off': inbound messages are refused and nothing is sent, while the plugin stays loaded. Setting enabled to false instead makes OpenClaw disable the whole plugin, including the termux commands"
+          },
+          "transport": {
+            "type": "string",
+            "enum": [
+              "local",
+              "ssh"
+            ],
+            "description": "Send/media transport: 'local' on the Termux phone (default) or 'ssh' from a remote Linux Gateway"
+          },
+          "sshTarget": {
+            "type": "string",
+            "description": "When transport='ssh', SSH user@host for the Termux phone (e.g. u0_a000@<phone-host>)"
+          },
+          "sshPort": {
+            "type": "number",
+            "description": "When transport='ssh', SSH port on the Termux phone (default: 8022)"
+          },
+          "inboundSecret": {
+            "type": "string",
+            "description": "Shared secret verified via the x-termux-sms-secret header on /termux-sms-channel/inbound. Required: without it every inbound message is refused"
+          },
+          "eavesdropToken": {
+            "type": "string",
+            "description": "Turns on the /eavesdrop viewer and is required to open it (once as ?token=, which sets a cookie, or as the x-termux-eavesdrop-token header)"
+          },
+          "myNumber": {
+            "type": "string",
+            "description": "Your SIM E.164 phone number"
+          },
+          "allowFrom": {
+            "type": "string",
+            "description": "Comma-separated E.164 sender allowlist (also used as outbound recipient allowlist when set). Empty refuses every sender"
+          },
+          "secondaryFrom": {
+            "type": "string",
+            "description": "Comma-separated E.164 secondary owner numbers (replies route to primary allowFrom)"
+          },
+          "secondaryWarning": {
+            "type": "string",
+            "description": "Optional notice sent back to secondaryFrom when used"
+          },
+          "rejectMessage": {
+            "type": "string",
+            "description": "Optional reply sent to unlisted senders (empty = silent drop)"
+          },
+          "hookScript": {
+            "type": "string",
+            "description": "Optional script executed per saved inbound MMS part: <script> <mime> <saved_path>"
+          },
+          "instanceName": {
+            "type": "string",
+            "description": "Instance label reported in /status"
+          },
+          "pollIntervalMs": {
+            "type": "number",
+            "description": "Compatibility field (polling is owned by termux-sms-poll)"
+          },
+          "mediaDir": {
+            "type": "string",
+            "description": "Compatibility field"
+          }
+        }
+      }
+    }
+  }
+}

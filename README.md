@@ -1,45 +1,54 @@
 # `openclaw-termux-integration`
 
-> **Status: In development** (projected integration target for the 4-phase Android/Termux rebuild).
-> - **Engineering progress & session journal:** `openclaw-termux-journal` *(private)*
+> **Status: Integration candidate (Stages 1–4 + optional Stage 5 SMS/MMS verified on Android/Termux hardware)**
 
----
+Unified, zero-dependency, cleanroom toolkit for hosting **OpenClaw** reliably on Android/Termux under **`runit` / `termux-services`**, with no Python required and zero duplicated patch code.
 
-## Architectural Goal: One Cohesive Package, Two Entrypoints
+## Two Entrypoints, One Package
 
-`openclaw-termux-integration` is the convergence target uniting the four independently developed and hardware-gated phases into one public-ready package:
+| Entrypoint | Purpose |
+|---|---|
+| `bin/openclaw-termux` | Standalone CLI (`prep`, `install`, `patch`, `probe`, `harden`, `upgrade`, `version`) |
+| `openclaw.plugin.json` → `dist/index.js` | OpenClaw plugin (`openclaw termux ...`, `termux_mms_send`, optional `termux-sms-channel` + `/eavesdrop`) |
 
-1. **Standalone CLI (`bin/openclaw-termux <prep|install|plugin|harden|update|restore>`):**
-   - Zero npm dependencies (`bash` for Stage 1 before Node exists; pure Node `node:*` stdlib for Stages 2–4).
-   - Runs on a blank Termux installation on Day 0 and survives detached offline OpenClaw upgrades.
-2. **OpenClaw Plugin (`openclaw.plugin.json` → `openclaw termux ...`):**
-   - Installed via `openclaw plugins install` (offline peer symlink + SQLite provenance record).
-   - Exposes `setup | start | stop | restart | status | logs | update | patch | env | doctor | harden` plus optional `sms setup | on | off | tap`.
+## Quick Start
 
----
+```bash
+# Stage 1 — Termux packages, runit/sv helpers, boot hooks (pure bash)
+./bin/openclaw-termux prep
 
-## Component Phases
+# Stage 2 — Install OpenClaw, apply Android compatibility patches, run live probes
+./bin/openclaw-termux install --dry-run
+./bin/openclaw-termux install patch
+./bin/openclaw-termux install probe
 
-| Phase | Repository | Responsibility | Current Gate Status |
-|---|---|---|---|
-| **1** | `openclaw-termux-1-prep` | Pure-bash Termux substrate, package baseline, composable `runit`/`sv` helpers, `sshd:8022` cutover, `Termux:Boot` hooks | **Gate 1 passed on hardware** (2026-12-23) |
-| **2** | `openclaw-termux-2-install` | OpenClaw install (`--allow-scripts=openclaw`), audited Android `dist/` patches (`--dry-run` + receipt), post-patch behavioural probes, external-supervisor `.env` | In development (skeleton) |
-| **3** | `openclaw-termux-3-plugin` | `openclaw termux` external-supervisor `runit` lifecycle, bounded `gateway.state.lock` stop escalation, `tmux`-safe detached updates, `VACUUM INTO` backup/restore, decoupled optional SMS/MMS + `/eavesdrop` | In development (skeleton) |
-| **4** | `openclaw-termux-4-harden` | Android shared-loopback (`127.0.0.1`) threat-model enforcement (`openclaw termux harden`), permission & Doze audits, `node:test` + `npm pack` + `--upstream` CI gates | In development (skeleton) |
+# Stage 3 — Validate and install plugin (add --accept-capabilities on 2026.12.20+)
+openclaw plugins validate --root . --entry ./dist/index.js
+openclaw plugins install --force --accept-capabilities .
+openclaw termux setup
+openclaw termux start
 
----
-
-## Repository Hygiene
-
-This package is designed for eventual cleanroom public release. No real hostnames, tailnet names, LAN addresses, real Android `u0_a*` UIDs, personal email addresses, or phone numbers may enter this repository:
-
-```text
-YOUR-HOST.YOUR-TAILNET.ts.net
-u0_a000@<phone-host>
-+15550000000
+# Stage 4 — Audit and safely tighten permissions / shared-loopback controls
+./bin/openclaw-termux harden --check
+./bin/openclaw-termux harden --apply
 ```
 
----
+## Development & Verification
+
+```bash
+npm test             # Runs all unit & integration suites (node:test)
+npm run pack:check   # Verifies strict runtime-only npm pack allowlist
+```
+
+## Documentation
+
+- [docs/architecture.md](./docs/architecture.md) — unified architecture & single-owner contracts
+- [docs/stage-1-prep.md](./docs/stage-1-prep.md) — Termux + `runit`/`sv` substrate
+- [docs/stage-2-install.md](./docs/stage-2-install.md) — patch engine & live probes
+- [docs/stage-3-plugin.md](./docs/stage-3-plugin.md) — supervisor plugin & `tmux`-safe upgrades
+- [docs/stage-4-harden.md](./docs/stage-4-harden.md) — Android shared-loopback lockdown
+- [docs/stage-5-sms.md](./docs/stage-5-sms.md) — optional native SIM SMS/MMS setup & re-hardening
+- [docs/ci.yml.example](./docs/ci.yml.example) — GitHub Actions CI template
 
 ## License
 

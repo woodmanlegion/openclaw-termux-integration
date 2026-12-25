@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+/**
+ * openclaw-termux — Unified standalone CLI entrypoint for OpenClaw on Android/Termux.
+ *
+ * Delegates cleanly to the single canonical stage executables inside this package:
+ *   prep     -> bin/openclaw-termux-1-prep   (Termux + runit/sv substrate)
+ *   install  -> bin/openclaw-termux-install  (OpenClaw install, patches, probes)
+ *   patch    -> bin/openclaw-termux-install patch
+ *   probe    -> bin/openclaw-termux-install probe
+ *   harden   -> bin/openclaw-termux-harden   (shared-loopback audit & safe --apply)
+ *   upgrade  -> bin/openclaw-termux-upgrade  (tmux-guarded detached upgrade runner)
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+
+function pkgVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version || "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+function usage() {
+  process.stdout.write(`openclaw-termux v${pkgVersion()} — unified Android/Termux toolchain for OpenClaw
+
+Usage:
+  openclaw-termux prep [args...]       Stage 1: Termux packages, runit/sv, boot hooks
+  openclaw-termux install [args...]    Stage 2: Install/patch/probe OpenClaw
+  openclaw-termux patch [args...]      Stage 2 shortcut: apply Android compatibility patches
+  openclaw-termux probe [args...]      Stage 2 shortcut: run live post-patch probes
+  openclaw-termux harden [args...]     Stage 4: Audit/apply shared-loopback & permission checks
+  openclaw-termux upgrade [args...]    Stage 3: Run tmux-safe detached upgrade runner
+  openclaw-termux version              Print package version
+  openclaw-termux help                 Show this help
+
+Plugin commands (once installed into OpenClaw):
+  openclaw termux setup|start|stop|restart|status|update|backup|restore|sms ...
+`);
+}
+
+function runScript(binName, args, isNode) {
+  const full = path.join(__dirname, binName);
+  const env = {
+    ...process.env,
+    OPENCLAW_TERMUX_INSTALL_BIN: process.env.OPENCLAW_TERMUX_INSTALL_BIN || path.join(__dirname, "openclaw-termux-install"),
+  };
+  const cmd = isNode ? process.execPath : "bash";
+  const res = spawnSync(cmd, [full, ...args], { stdio: "inherit", env });
+  if (res.error) {
+    process.stderr.write(`openclaw-termux: failed to run ${binName}: ${res.error.message}\n`);
+    process.exit(1);
+  }
+  process.exit(res.status ?? 1);
+}
+
+const [sub, ...rest] = process.argv.slice(2);
+switch (sub) {
+  case undefined:
+  case "help":
+  case "-h":
+  case "--help":
+    usage();
+    process.exit(0);
+    break;
+  case "version":
+  case "-v":
+  case "--version":
+    process.stdout.write(`openclaw-termux ${pkgVersion()}\n`);
+    process.exit(0);
+    break;
+  case "prep":
+    runScript("openclaw-termux-1-prep", rest, false);
+    break;
+  case "install":
+    runScript("openclaw-termux-install", rest, true);
+    break;
+  case "patch":
+    runScript("openclaw-termux-install", ["patch", ...rest], true);
+    break;
+  case "probe":
+    runScript("openclaw-termux-install", ["probe", ...rest], true);
+    break;
+  case "harden":
+    runScript("openclaw-termux-harden", rest, true);
+    break;
+  case "upgrade":
+    runScript("openclaw-termux-upgrade", rest, false);
+    break;
+  default:
+    process.stderr.write(`openclaw-termux: unknown subcommand '${sub}'\n`);
+    usage();
+    process.exit(2);
+}

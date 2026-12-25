@@ -1,0 +1,451 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# openclaw-termux-upgrade — Detached offline upgrader & profile-scoped VACUUM INTO backup/restore.
+#
+# Delegates patching and post-patch behavioural probes to Phase 2's canonical host tool
+# (~/.local/bin/openclaw-termux-install) so patches are never duplicated across repos.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+PLUGIN_LIB="$(cd "$SCRIPT_DIR/../lib" && pwd)"
+VERSION_JS="$PLUGIN_LIB/version.js"
+
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+HOME="${HOME:-/data/data/com.termux/files/home}"
+export SVDIR="${SVDIR:-$PREFIX/var/service}"
+export TMPDIR="${TMPDIR:-$PREFIX/tmp}"
+export PATH="$HOME/.local/bin:$PREFIX/bin:$PREFIX/bin/applets:/system/bin"
+
+OPENCLAW_PKG="${OPENCLAW_PKG:-$PREFIX/lib/node_modules/openclaw}"
+if [[ -z "${OPENCLAW_NPM_PREFIX:-}" && "$OPENCLAW_PKG" == */lib/node_modules/openclaw ]]; then
+  OPENCLAW_NPM_PREFIX="${OPENCLAW_PKG%/lib/node_modules/openclaw}"
+fi
+OPENCLAW_NPM_PREFIX="${OPENCLAW_NPM_PREFIX:-}"
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [[ -n "${OPENCLAW_TERMUX_INSTALL_BIN:-}" ]]; then
+  INSTALL_TOOL="$OPENCLAW_TERMUX_INSTALL_BIN"
+elif [[ -x "$SCRIPT_DIR/openclaw-termux-install" ]]; then
+  INSTALL_TOOL="$SCRIPT_DIR/openclaw-termux-install"
+else
+  INSTALL_TOOL="$HOME/.local/bin/openclaw-termux-install"
+fi
+
+OC_PROFILE="${OPENCLAW_TERMUX_PROFILE:-}"
+OC_STATE_DIR="${OPENCLAW_TERMUX_STATE_DIR:-${OPENCLAW_STATE_DIR:-$HOME/.openclaw${OC_PROFILE:+-$OC_PROFILE}}}"
+OC_CONFIG="${OPENCLAW_TERMUX_CONFIG_PATH:-${OPENCLAW_CONFIG_PATH:-$OC_STATE_DIR/openclaw.json}}"
+OC_SERVICE="${OPENCLAW_TERMUX_SERVICE:-openclaw${OC_PROFILE:+-$OC_PROFILE}}"
+OC_PROFILE_ARGS=()
+[[ -n "$OC_PROFILE" ]] && OC_PROFILE_ARGS=(--profile "$OC_PROFILE")
+
+STOP_TIMEOUT_SEC="${OPENCLAW_TERMUX_STOP_TIMEOUT_SEC:-20}"
+READYZ_TIMEOUT_SEC="${OPENCLAW_TERMUX_READYZ_TIMEOUT_SEC:-180}"
+
+log() { echo "[openclaw-termux-upgrade $(date +%H:%M:%S)] $*"; }
+
+oc() {
+  node "$OPENCLAW_PKG/openclaw.mjs" "${OC_PROFILE_ARGS[@]}" "$@"
+}
+
+npm_tag_version() {
+  { npm view openclaw "dist-tags.$1" 2>/dev/null || true; } | tail -1 | tr -d '[:space:]'
+}
+
+resolve_target() {
+  local req="$1" channel latest beta
+  TARGET_SOURCE=""
+  RESOLVED_VER=""
+  if [[ -z "$req" ]]; then
+    channel=$(jq -r '.update.channel // "stable"' "$OC_CONFIG" 2>/dev/null || true)
+    [[ -n "$channel" && "$channel" != "null" ]] || channel=stable
+    TARGET_SOURCE="update.channel $channel"
+    case "$channel" in
+      stable) RESOLVED_VER=$(npm_tag_version latest) ;;
+      beta)
+        latest=$(npm_tag_version latest)
+        beta=$(npm_tag_version beta)
+        RESOLVED_VER=$(node "$VERSION_JS" newest "$latest" "$beta")
+        ;;
+      extended-stable) RESOLVED_VER=$(npm_tag_version extended-stable) ;;
+      *)
+        log "ERROR: unsupported update.channel '$channel'"
+        exit 1
+        ;;
+    esac
+    if [[ -z "$RESOLVED_VER" ]]; then
+      log "ERROR: could not resolve version for $TARGET_SOURCE from npm. Nothing changed."
+      exit 1
+    fi
+    return 0
+  fi
+  TARGET_SOURCE="requested"
+  if [[ "$req" =~ ^v?[0-9] ]]; then
+    RESOLVED_VER="${req#v}"
+  else
+    RESOLVED_VER=$(npm_tag_version "$req")
+    if [[ -z "$RESOLVED_VER" ]]; then
+      log "ERROR: npm has no openclaw dist-tag '$req'. Nothing changed."
+      exit 1
+    fi
+    TARGET_SOURCE="npm dist-tag $req"
+  fi
+}
+
+npm_install_openclaw() {
+  if [[ -z "$OPENCLAW_NPM_PREFIX" ]]; then
+    log "ERROR: $OPENCLAW_PKG is not an npm global install; refusing to run npm"
+    exit 1
+  fi
+  local npm_ver
+  npm_ver=$(npm --version 2>/dev/null || echo "0")
+  if [[ "${npm_ver%%.*}" =~ ^[0-9]+$ && "${npm_ver%%.*}" -ge 12 ]]; then
+    log "npm $npm_ver: installing openclaw@$1 (--allow-scripts=openclaw)"
+    npm install -g --prefix "$OPENCLAW_NPM_PREFIX" --allow-scripts=openclaw "openclaw@$1" --no-audit --no-fund
+  else
+    log "npm $npm_ver: installing openclaw@$1 (--ignore-scripts)"
+    npm install -g --prefix "$OPENCLAW_NPM_PREFIX" --ignore-scripts "openclaw@$1" --no-audit --no-fund
+    if [[ -f "$OPENCLAW_PKG/scripts/postinstall-bundled-plugins.mjs" ]]; then
+      (cd "$OPENCLAW_PKG" && npm_config_ignore_scripts=true node scripts/postinstall-bundled-plugins.mjs) || true
+    fi
+  fi
+}
+
+ensure_env() {
+  export OPENCLAW_SUPERVISOR_MODE=external
+  export OPENCLAW_SERVICE_REPAIR_POLICY=external
+  export OPENCLAW_CHILD_OOM_SCORE_ADJ=0
+  export OPENCLAW_EXEC_SHELL_SNAPSHOT=0
+  if [[ -z "${LD_PRELOAD:-}" && -f "$PREFIX/lib/libtermux-exec-ld-preload.so" ]]; then
+    export LD_PRELOAD="$PREFIX/lib/libtermux-exec-ld-preload.so"
+  fi
+  if [[ -f "$OC_STATE_DIR/.env" ]]; then
+    set -a
+    # shellcheck disable=SC1091
+    . "$OC_STATE_DIR/.env"
+    set +a
+  fi
+}
+
+run_phase2_patch_and_probe() {
+  if [[ ! -x "$INSTALL_TOOL" ]]; then
+    log "ERROR: Phase 2 installer/patcher not found at $INSTALL_TOOL"
+    exit 1
+  fi
+  log "Delegating patch step to $INSTALL_TOOL..."
+  "$INSTALL_TOOL" patch --pkg-root "$OPENCLAW_PKG" --prefix "$PREFIX"
+  log "Running Phase 2 behavioural probes..."
+  "$INSTALL_TOOL" probe --pkg-root "$OPENCLAW_PKG" --prefix "$PREFIX"
+}
+
+UPGRADE_LOCK=""
+upgrade_lock_path() {
+  local real key
+  real=$(readlink -f "$OPENCLAW_PKG" 2>/dev/null || printf %s "$OPENCLAW_PKG")
+  key=$(printf %s "$real" | sha256sum | cut -c1-12)
+  printf %s "$HOME/.local/state/openclaw-termux/locks/upgrade-$key"
+}
+
+acquire_upgrade_lock() {
+  local lock holder
+  lock=$(upgrade_lock_path)
+  mkdir -p "$(dirname "$lock")"
+  if ! mkdir "$lock" 2>/dev/null; then
+    holder=$(cat "$lock/owner" 2>/dev/null || true)
+    if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
+      log "Another upgrade of $OPENCLAW_PKG is running (owner $holder). Refusing concurrent run."
+      exit 1
+    fi
+    log "Removing stale upgrade lock (owner ${holder:-unknown} is not running)."
+    rm -rf "$lock"
+    mkdir "$lock" || { log "ERROR: could not acquire lock $lock"; exit 1; }
+  fi
+  printf '%s\n' "$$" > "$lock/owner"
+  printf '%s\n' "$OPENCLAW_PKG" > "$lock/package"
+  UPGRADE_LOCK="$lock"
+  trap 'rm -rf "$UPGRADE_LOCK"' EXIT
+}
+
+# Bounded stop: sv down -> wait up to STOP_TIMEOUT_SEC -> sv force-stop
+stop_service_bounded() {
+  if [[ ! -d "$SVDIR/$OC_SERVICE" ]]; then
+    return 0
+  fi
+  touch "$SVDIR/$OC_SERVICE/down"
+  sv down "$OC_SERVICE" 2>/dev/null || true
+  local elapsed=0
+  while (( elapsed < STOP_TIMEOUT_SEC )); do
+    if ! sv status "$OC_SERVICE" 2>/dev/null | grep -q '^run:'; then
+      log "Service $OC_SERVICE stopped cleanly after ${elapsed}s"
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  log "Service $OC_SERVICE still running after ${STOP_TIMEOUT_SEC}s; escalating to sv force-stop"
+  sv force-stop "$OC_SERVICE" 2>/dev/null || true
+  sleep 2
+  sv status "$OC_SERVICE" || true
+}
+
+LAST_BACKUP=""
+RESTORE_STAGE=""
+SELF_PATH="$SCRIPT_DIR/$(basename "$(readlink -f "${BASH_SOURCE[0]}")")"
+
+gateway_port() {
+  local port
+  port=$(jq -r '.gateway.port // 18789' "$OC_CONFIG" 2>/dev/null) || port=18789
+  case "$port" in ""|*[!0-9]*) port=18789 ;; esac
+  printf '%s' "$port"
+}
+
+take_offline_backup() {
+  local cur_ver="${1:-unknown}"
+  local backup_dir="$OC_STATE_DIR/backups/pre-upgrade"
+  umask 077
+  mkdir -p "$backup_dir"
+  local stage="$TMPDIR/oc-pre-upgrade-$$"
+  local sdir="$stage/openclaw-state"
+  mkdir -p "$sdir/state" "$sdir/agents/main/agent"
+  trap "rm -rf '$stage'" RETURN
+
+  node - "$sdir" "$OC_STATE_DIR" << 'VAC_EOF'
+const fs = require("node:fs");
+const { DatabaseSync } = require("node:sqlite");
+const stage = process.argv[2];
+const stateDir = process.argv[3];
+const pairs = [
+  [stateDir + "/state/openclaw.sqlite", stage + "/state/openclaw.sqlite"],
+  [stateDir + "/agents/main/agent/openclaw-agent.sqlite", stage + "/agents/main/agent/openclaw-agent.sqlite"]
+];
+for (const [src, dst] of pairs) {
+  if (!fs.existsSync(src)) continue;
+  const db = new DatabaseSync(src);
+  const safeDst = dst.split("'").join("''");
+  db.exec(`VACUUM INTO '${safeDst}'`);
+  db.close();
+  const check = new DatabaseSync(dst, { readOnly: true });
+  const ok = check.prepare("PRAGMA integrity_check").get();
+  check.close();
+  if (ok?.integrity_check !== "ok") throw new Error("Backup integrity check failed for " + dst);
+}
+VAC_EOF
+
+  for item in .env openclaw.json credentials devices discord identity; do
+    [[ -e "$OC_STATE_DIR/$item" ]] && cp -a "$OC_STATE_DIR/$item" "$sdir/$item"
+  done
+  [[ -f "$OC_STATE_DIR/agents/main/agent/models.json" ]] && cp -a "$OC_STATE_DIR/agents/main/agent/models.json" "$sdir/agents/main/agent/models.json"
+  if [[ -d "$HOME/.config/termux-sms" ]]; then
+    cp -a "$HOME/.config/termux-sms" "$stage/termux-sms-config"
+  fi
+
+  local taken out
+  taken=$(date +%Y%m%d-%H%M%S)
+  out="$backup_dir/openclaw-pre-${cur_ver}-${taken}.tar.gz"
+  {
+    echo "openclaw-termux pre-upgrade backup"
+    echo "OpenClaw version: $cur_ver"
+    echo "Profile: ${OC_PROFILE:-default}"
+    echo "State folder: $OC_STATE_DIR"
+    echo "Taken: $taken"
+  } > "$stage/BACKUP-INFO"
+  tar -czf "$out" -C "$stage" .
+  chmod 600 "$out"
+  LAST_BACKUP="$out"
+  log "Pre-upgrade backup saved & integrity-checked: $out ($(du -h "$out" | cut -f1))"
+}
+
+restore_backup() {
+  local file="${1:-}" listing prefix src aside rel n=0 port code
+  if [[ -z "$file" || ! -f "$file" ]]; then
+    log "ERROR: no backup file '${file}'. Usage: openclaw-termux-upgrade restore <backup.tar.gz>"
+    exit 1
+  fi
+  if [[ -d "$SVDIR/$OC_SERVICE" ]] && sv status "$OC_SERVICE" 2>/dev/null | grep -q '^run:'; then
+    log "ERROR: service $OC_SERVICE is running. Stop it first."
+    exit 1
+  fi
+  port=$(gateway_port)
+  code=$(curl -s -m 3 -o /dev/null -w "%{http_code}" "http://127.0.0.1:${port}/readyz" 2>/dev/null || true)
+  if [[ -n "$code" && "$code" != "000" ]]; then
+    log "ERROR: a Gateway answers on port $port. Stop it first."
+    exit 1
+  fi
+  listing=$(tar -tzf "$file") || { log "ERROR: cannot read $file"; exit 1; }
+  if grep -q '^\./openclaw-state/' <<< "$listing"; then
+    prefix="./openclaw-state"
+  elif grep -q '^\./\.openclaw/' <<< "$listing"; then
+    prefix="./.openclaw"
+  else
+    log "ERROR: $file is not an openclaw-termux pre-upgrade backup."
+    exit 1
+  fi
+
+  acquire_upgrade_lock
+  umask 077
+  RESTORE_STAGE="$TMPDIR/oc-restore-$$"
+  trap 'rm -rf "$UPGRADE_LOCK" "$RESTORE_STAGE"' EXIT
+  rm -rf "$RESTORE_STAGE"
+  mkdir -p "$RESTORE_STAGE"
+  tar -xzf "$file" -C "$RESTORE_STAGE" "$prefix"
+  src="$RESTORE_STAGE/${prefix#./}"
+
+  if ! node - "$src" << 'CHK_EOF'
+const fs = require("node:fs");
+const { DatabaseSync } = require("node:sqlite");
+for (const rel of ["state/openclaw.sqlite", "agents/main/agent/openclaw-agent.sqlite"]) {
+  const p = process.argv[2] + "/" + rel;
+  if (!fs.existsSync(p)) continue;
+  const db = new DatabaseSync(p, { readOnly: true });
+  const result = db.prepare("PRAGMA integrity_check").get()?.integrity_check;
+  db.close();
+  if (result !== "ok") {
+    console.error("integrity check failed for " + rel + ": " + result);
+    process.exit(1);
+  }
+}
+CHK_EOF
+  then
+    log "ERROR: backup SQLite integrity check failed. Nothing was changed."
+    exit 1
+  fi
+
+  aside="$OC_STATE_DIR/backups/replaced-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$OC_STATE_DIR"
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ -e "$OC_STATE_DIR/$rel" || -L "$OC_STATE_DIR/$rel" ]]; then
+      mkdir -p "$aside/$(dirname "$rel")"
+      mv "$OC_STATE_DIR/$rel" "$aside/$rel"
+    fi
+    n=$((n + 1))
+  done < <(cd "$src" && find . \( -type f -o -type l \) -print0)
+
+  for rel in state/openclaw.sqlite agents/main/agent/openclaw-agent.sqlite; do
+    [[ -f "$src/$rel" ]] || continue
+    for sfx in -wal -shm -journal; do
+      if [[ -e "$OC_STATE_DIR/$rel$sfx" ]]; then
+        mkdir -p "$aside/$(dirname "$rel")"
+        mv "$OC_STATE_DIR/$rel$sfx" "$aside/$rel$sfx"
+      fi
+    done
+  done
+  cp -a "$src/." "$OC_STATE_DIR/"
+  log "Restored $n files from $file into $OC_STATE_DIR (replaced files moved to $aside)."
+}
+
+wait_for_readyz() {
+  local port max_polls i code
+  port=$(gateway_port)
+  max_polls=$(( (READYZ_TIMEOUT_SEC + 1) / 2 ))
+  log "Polling http://127.0.0.1:${port}/readyz (up to ${READYZ_TIMEOUT_SEC}s)..."
+  for i in $(seq 1 "$max_polls"); do
+    code=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:${port}/readyz" || echo "000")
+    if [[ "$code" == "200" ]]; then
+      log "Gateway /readyz HTTP 200 after $((i * 2))s!"
+      return 0
+    fi
+    sleep 2
+  done
+  log "WARNING: Gateway did not reach /readyz HTTP 200 within ${READYZ_TIMEOUT_SEC}s"
+  return 1
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  backup)
+    cur_ver=$(node -e 'try{console.log(require(process.argv[1]+"/package.json").version)}catch{console.log("unknown")}' "$OPENCLAW_PKG")
+    take_offline_backup "$cur_ver"
+    ;;
+  restore)
+    restore_backup "${1:-}"
+    ;;
+  upgrade)
+    target_ver=""
+    wait_proc=""
+    dry_run=0
+    skip_backup=0
+    force=0
+    allow_downgrade=0
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --latest) target_ver="latest" ;;
+        --force) force=1 ;;
+        --downgrade) allow_downgrade=1 ;;
+        --dry-run) dry_run=1 ;;
+        --skip-backup) skip_backup=1 ;;
+        --wait-pid) wait_proc="${2:-}"; shift ;;
+        -*) echo "[openclaw-termux-upgrade] Unknown option: $1" >&2; exit 2 ;;
+        *) target_ver="$1" ;;
+      esac
+      shift
+    done
+
+    cur_ver=$(node -e 'try{console.log(require(process.argv[1]+"/package.json").version)}catch{console.log("none")}' "$OPENCLAW_PKG")
+    resolve_target "$target_ver"
+    resolved_ver="$RESOLVED_VER"
+    order=$(node "$VERSION_JS" compare "$resolved_ver" "$cur_ver" 2>/dev/null || echo unknown)
+    same_version=0
+    [[ "$order" == 0 || "$resolved_ver" == "$cur_ver" ]] && same_version=1
+    is_downgrade=0
+    [[ "$order" == -1 ]] && is_downgrade=1
+
+    if [[ "$dry_run" -eq 1 ]]; then
+      echo "=== openclaw termux update --dry-run ==="
+      echo "Current: $cur_ver | Target: $resolved_ver ($TARGET_SOURCE) | Service: $OC_SERVICE | Installer: $INSTALL_TOOL"
+      echo "Steps: bounded stop (${STOP_TIMEOUT_SEC}s -> force-stop) -> VACUUM INTO backup -> npm install -> Phase 2 patch + probe -> doctor --fix -> start -> /readyz (${READYZ_TIMEOUT_SEC}s)"
+      exit 0
+    fi
+
+    if [[ "$same_version" -eq 1 && "$force" -eq 0 ]]; then
+      log "OpenClaw is already $cur_ver (use --force to reinstall)."
+      exit 0
+    fi
+    if [[ "$is_downgrade" -eq 1 && "$allow_downgrade" -eq 0 ]]; then
+      log "Refusing downgrade $cur_ver -> $resolved_ver without --downgrade."
+      exit 1
+    fi
+
+    if [[ -n "$wait_proc" ]]; then
+      log "Waiting for invoking CLI ($wait_proc) to exit..."
+      for _ in $(seq 1 20); do
+        kill -0 "$wait_proc" 2>/dev/null || break
+        sleep 0.5
+      done
+    fi
+
+    acquire_upgrade_lock
+    log "Starting upgrade: $cur_ver -> $resolved_ver"
+    stop_service_bounded
+
+    if [[ "$skip_backup" -eq 0 && -d "$OC_STATE_DIR" ]]; then
+      take_offline_backup "$cur_ver"
+    fi
+
+    npm_install_openclaw "$resolved_ver"
+    installed_ver=$(node -e 'console.log(require(process.argv[1]+"/package.json").version)' "$OPENCLAW_PKG")
+    run_phase2_patch_and_probe
+
+    ensure_env
+    log "Updating installed plugins offline..."
+    oc plugins update --all || log "WARNING: plugins update returned non-zero; continuing"
+
+    log "Running offline openclaw doctor --fix --non-interactive..."
+    if ! oc doctor --fix --non-interactive; then
+      log "ERROR: doctor --fix failed. Leaving $OC_SERVICE stopped."
+      [[ -n "$LAST_BACKUP" ]] && log "Restore with: $SELF_PATH restore $LAST_BACKUP"
+      exit 1
+    fi
+
+    if [[ -d "$SVDIR/$OC_SERVICE" && -f "$OC_CONFIG" ]]; then
+      rm -f "$SVDIR/$OC_SERVICE/down"
+      sv up "$OC_SERVICE"
+      wait_for_readyz
+    fi
+    log "Upgrade complete ($cur_ver -> $installed_ver)"
+    ;;
+  *)
+    echo "Usage: openclaw-termux-upgrade <upgrade [ver|--latest] [--dry-run] [--force] [--downgrade] [--skip-backup] | backup | restore <backup.tar.gz>>"
+    ;;
+esac

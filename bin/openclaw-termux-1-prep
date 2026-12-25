@@ -1,0 +1,522 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# openclaw-termux-1-prep — Phase 1: Termux & runit substrate provisioner
+#
+# Pure bash (no Node or OpenClaw assumed). Safe to re-run (idempotent).
+# Compatible with downstream runit services (OpenClaw Gateway, logcat-persist,
+# or standalone phone-as-MCP / SMS webhook pollers).
+# Use --dry-run to inspect every step without modifying the device.
+
+set -euo pipefail
+
+DRY_RUN=0
+WITH_MEDIA=0
+WITH_TAILSCALE=0
+SKIP_UPGRADE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=1 ;;
+    --with-media) WITH_MEDIA=1 ;;
+    --with-tailscale) WITH_TAILSCALE=1 ;;
+    --skip-upgrade) SKIP_UPGRADE=1 ;;
+    -h|--help)
+      cat <<'USAGE'
+Usage: openclaw-termux-1-prep [options]
+
+Options:
+  --dry-run         Report checks and planned writes without changing state
+  --with-media      Also install ffmpeg before bulk upgrade (useful for MMS/audio)
+  --with-tailscale  Install optional ~/.termux/boot/20-tailscale hook
+  --skip-upgrade    Skip pkg update/upgrade (still requires fresh apt cache)
+  -h, --help        Show this help
+USAGE
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown option: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+export SVDIR="${SVDIR:-$PREFIX/var/service}"
+export LOGDIR="${LOGDIR:-$PREFIX/var/log}"
+export DRY_RUN
+LOG_PREFIX="[stage-1-prep]"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HELPER_SRC=""
+if [ -f "$SCRIPT_DIR/../lib/sv-helpers.sh" ]; then
+  HELPER_SRC="$SCRIPT_DIR/../lib/sv-helpers.sh"
+elif [ -f "$HOME/.local/libexec/openclaw-termux/sv-helpers.sh" ]; then
+  HELPER_SRC="$HOME/.local/libexec/openclaw-termux/sv-helpers.sh"
+fi
+
+if [ -n "$HELPER_SRC" ]; then
+  # shellcheck disable=SC1090
+  source "$HELPER_SRC"
+fi
+
+log() {
+  printf '%s %s\n' "$LOG_PREFIX" "$*"
+}
+
+warn() {
+  printf '%s WARN: %s\n' "$LOG_PREFIX" "$*" >&2
+}
+
+# Self-contained fallback if invoked as a single SCP'd file without lib/sv-helpers.sh
+if ! declare -F sv_write_if_changed >/dev/null 2>&1; then
+  sv_write_if_changed() {
+    local dest="$1"
+    local mode="$2"
+    mkdir -p "$PREFIX/tmp"
+    local tmp
+    tmp="$(mktemp "$PREFIX/tmp/openclaw-termux-prep.XXXXXX")"
+    cat > "$tmp"
+
+    if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
+      log "unchanged: $dest"
+      rm -f "$tmp"
+      return 0
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+      if [ -f "$dest" ]; then
+        log "DRY-RUN: would update $dest (diff follows):"
+        diff -u "$dest" "$tmp" || true
+      else
+        log "DRY-RUN: would create $dest (mode $mode)"
+      fi
+      rm -f "$tmp"
+      return 0
+    fi
+
+    mkdir -p "$(dirname "$dest")"
+    if [ -f "$dest" ]; then
+      local bak_dir="$HOME/.local/state/openclaw-termux/backups"
+      mkdir -p "$bak_dir"
+      chmod 0700 "$bak_dir"
+      local safe_tag
+      safe_tag="$(printf '%s' "$dest" | sed 's|^/||; s|/|__|g')"
+      local bak="$bak_dir/${safe_tag}.bak-$(date +%Y%m%d-%H%M%S)"
+      cp -p "$dest" "$bak"
+      chmod 0600 "$bak"
+      log "backup: $bak"
+    fi
+    mv "$tmp" "$dest"
+    chmod "$mode" "$dest"
+    log "wrote: $dest (mode $mode)"
+  }
+
+  sv_ensure_daemon() {
+    export LD_PRELOAD="${LD_PRELOAD:-$PREFIX/lib/libtermux-exec-ld-preload.so}"
+    if [ -f "$PREFIX/etc/profile.d/start-services.sh" ]; then
+      # shellcheck disable=SC1090
+      source "$PREFIX/etc/profile.d/start-services.sh"
+      export SVDIR="$PREFIX/var/service"
+      return 0
+    fi
+    warn "missing $PREFIX/etc/profile.d/start-services.sh"
+    return 1
+  }
+
+  sv_wait_supervise_ok() {
+    local svc="$1"
+    local timeout_sec="${2:-15}"
+    local wait_i
+    for wait_i in $(seq 1 "$timeout_sec"); do
+      if [ -e "$SVDIR/$svc/supervise/ok" ]; then
+        return 0
+      fi
+      sleep 1
+    done
+    warn "timed out waiting for $SVDIR/$svc/supervise/ok"
+    return 1
+  }
+
+  sv_verify_stable_pid() {
+    local svc="$1"
+    local interval_sec="${2:-3}"
+    local sample1="" sample2="" i
+    for i in 1 2 3 4 5 6 7 8; do
+      sample1="$(sv status "$svc" 2>/dev/null | sed -n "s/^run: ${svc}: (pid \([0-9]*\)).*/\1/p" || true)"
+      if [ -n "$sample1" ]; then
+        sleep "$interval_sec"
+        sample2="$(sv status "$svc" 2>/dev/null | sed -n "s/^run: ${svc}: (pid \([0-9]*\)).*/\1/p" || true)"
+        if [ -n "$sample2" ] && [ "$sample1" = "$sample2" ]; then
+          log "ok: supervised $svc stable on pid $sample2"
+          return 0
+        fi
+        log "waiting for stable $svc pid (sample1=${sample1:-none}, sample2=${sample2:-none})"
+      else
+        sleep 2
+      fi
+    done
+    warn "supervised $svc did not stabilize on a single PID; current status:"
+    sv status "$svc" 2>&1 || true
+    return 1
+  }
+fi
+
+# --- 1. Android preflight (warn-only; always </dev/null on su -c) ---
+android_preflight() {
+  log "=== 1. Android preflight (warn-only) ==="
+  if ! command -v su >/dev/null 2>&1; then
+    warn "su not found; skipping root Android preflight checks"
+    return 0
+  fi
+
+  local boot_dump
+  boot_dump="$(su -c "dumpsys package com.termux.boot" </dev/null 2>/dev/null || true)"
+  if [ -z "$boot_dump" ]; then
+    warn "could not read com.termux.boot package info (root unavailable or denied?)"
+  elif printf '%s\n' "$boot_dump" | grep -q 'stopped=true'; then
+    warn "com.termux.boot has stopped=true; open Termux:Boot once on the phone so Android registers its boot receiver"
+  else
+    log "ok: com.termux.boot is not stopped"
+  fi
+
+  local doze
+  doze="$(su -c "dumpsys deviceidle whitelist" </dev/null 2>/dev/null || true)"
+  if [ -n "$doze" ]; then
+    for pkg in com.termux com.termux.boot com.termux.api com.tailscale.ipn; do
+      if printf '%s\n' "$doze" | grep -q ",$pkg,"; then
+        log "ok: doze exempt: $pkg"
+      else
+        warn "doze NOT exempt: $pkg (recommended: su -c \"cmd deviceidle whitelist +$pkg\" </dev/null)"
+      fi
+    done
+  else
+    warn "could not read deviceidle whitelist"
+  fi
+
+  local lock_disabled
+  lock_disabled="$(su -c "locksettings get-disabled" </dev/null 2>/dev/null || true)"
+  if [ "$lock_disabled" = "true" ]; then
+    log "ok: lock screen disabled (unattended boot unblocked)"
+  else
+    warn "lock screen state is '${lock_disabled:-unknown}'; a secure lock screen blocks unattended Termux startup after reboot"
+  fi
+
+  local aovpn
+  aovpn="$(su -c "settings get secure always_on_vpn_app" </dev/null 2>/dev/null || true)"
+  if [ -n "$aovpn" ] && [ "$aovpn" != "null" ]; then
+    log "ok: Always-on VPN configured ($aovpn)"
+  else
+    warn "Android Always-on VPN is not set (Settings -> Network & internet -> VPN)"
+  fi
+}
+
+# --- 2. Package baseline (pkg update before any install; ffmpeg before upgrade) ---
+install_packages() {
+  log "=== 2. Package baseline ==="
+  local pkgs=(
+    openssh
+    termux-services
+    nodejs
+    git
+    tmux
+    vim
+    jq
+    rsync
+    termux-api
+    curl
+  )
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$SKIP_UPGRADE" -eq 0 ]; then
+      log "DRY-RUN: would run pkg update"
+      if [ "$WITH_MEDIA" -eq 1 ]; then
+        log "DRY-RUN: would pre-install ffmpeg before bulk upgrade"
+      fi
+      log "DRY-RUN: would run non-interactive apt-get upgrade"
+    elif [ "$WITH_MEDIA" -eq 1 ]; then
+      pkgs+=(ffmpeg)
+    fi
+    log "DRY-RUN: would install: ${pkgs[*]}"
+    return 0
+  fi
+
+  export DEBIAN_FRONTEND=noninteractive
+  if [ "$SKIP_UPGRADE" -eq 0 ]; then
+    pkg update -y
+    if [ "$WITH_MEDIA" -eq 1 ]; then
+      apt-get -y \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        install ffmpeg
+    fi
+    apt-get -y \
+      -o Dpkg::Options::="--force-confdef" \
+      -o Dpkg::Options::="--force-confold" \
+      upgrade
+  elif [ "$WITH_MEDIA" -eq 1 ]; then
+    pkgs+=(ffmpeg)
+  fi
+
+  apt-get -y \
+    -o Dpkg::Options::="--force-confdef" \
+    -o Dpkg::Options::="--force-confold" \
+    install "${pkgs[@]}"
+
+  local missing=0
+  for bin in node npm git tmux jq rsync sshd termux-wake-lock curl sv sv-enable; do
+    if command -v "$bin" >/dev/null 2>&1; then
+      log "ok: bin $bin"
+    else
+      warn "missing bin after install: $bin"
+      missing=1
+    fi
+  done
+  if [ "$missing" -ne 0 ]; then
+    warn "one or more baseline binaries are missing"
+  fi
+}
+
+# --- 3. Install shared sv-helpers.sh for downstream runit services ---
+install_shared_helpers() {
+  if [ -n "$HELPER_SRC" ] && [ -f "$HELPER_SRC" ]; then
+    local target="$HOME/.local/libexec/openclaw-termux/sv-helpers.sh"
+    if [ "$HELPER_SRC" != "$target" ]; then
+      sv_write_if_changed "$target" 0700 < "$HELPER_SRC"
+    fi
+  fi
+}
+
+# --- 4. Safe sshd cutover to runit ---
+cutover_sshd_to_runit() {
+  log "=== 3. sshd -> runit cutover ==="
+  if [ "$DRY_RUN" -eq 1 ]; then
+    log "DRY-RUN: would ensure LD_PRELOAD + start-services.sh, wait for supervise/ok, enable sshd in runit, replace any manual listener, verify stable PID across 2 samples >=3s"
+    return 0
+  fi
+
+  sv_ensure_daemon || return 1
+  sv_wait_supervise_ok sshd 15 || true
+  sv-enable sshd || warn "sv-enable sshd returned non-zero (continuing to verify)"
+
+  # If a non-runsv sshd listener holds port 8022, supervised sshd cannot bind it.
+  # Kill ONLY the listener whose parent is NOT runsv; sshd-session children survive.
+  local runsv_pid=""
+  if [ -f "$SVDIR/sshd/supervise/pid" ]; then
+    runsv_pid="$(cat "$SVDIR/sshd/supervise/pid" 2>/dev/null || true)"
+  fi
+
+  local p comm ppid
+  for p in /proc/[0-9]*; do
+    p="${p##*/}"
+    case "$p" in
+      ''|*[!0-9]*) continue ;;
+    esac
+    [ -r "/proc/$p/comm" ] || continue
+    comm="$(cat "/proc/$p/comm" 2>/dev/null || true)"
+    [ "$comm" = "sshd" ] || continue
+    ppid="$(awk '/^PPid:/ {print $2}' "/proc/$p/status" 2>/dev/null || true)"
+    if [ -n "$runsv_pid" ] && [ "$p" = "$runsv_pid" ]; then
+      continue
+    fi
+    if [ -n "$ppid" ] && [ -r "/proc/$ppid/comm" ] && [ "$(cat "/proc/$ppid/comm" 2>/dev/null || true)" = "runsv" ]; then
+      continue
+    fi
+    log "stopping manual (non-runsv) sshd listener pid $p (ppid=${ppid:-unknown})"
+    kill "$p" 2>/dev/null || true
+  done
+
+  sv_verify_stable_pid sshd 3
+}
+
+# --- 5. Idempotent ~/.termux/boot/ hooks ---
+install_boot_hooks() {
+  log "=== 4. ~/.termux/boot/ hooks ==="
+  local boot_dir="$HOME/.termux/boot"
+
+  sv_write_if_changed "$boot_dir/10-start-services" 0700 <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+export PREFIX=/data/data/com.termux/files/usr
+export SVDIR="$PREFIX/var/service"
+export LD_PRELOAD="$PREFIX/lib/libtermux-exec-ld-preload.so"
+export PATH="$PREFIX/bin:$PATH"
+
+LOG="$HOME/.local/state/openclaw-termux/boot.log"
+mkdir -p "$(dirname "$LOG")"
+log() { printf '%s [10-start-services] %s\n' "$(date -Iseconds)" "$*" >> "$LOG"; }
+
+log "starting (uid=$(id -u))"
+if command -v termux-wake-lock >/dev/null 2>&1; then
+  termux-wake-lock && log "wake-lock acquired" || log "WARN: wake-lock failed"
+else
+  log "WARN: termux-wake-lock not found"
+fi
+
+if [ -f "$PREFIX/etc/profile.d/start-services.sh" ]; then
+  . "$PREFIX/etc/profile.d/start-services.sh"
+  log "sourced start-services.sh (SVDIR=$SVDIR)"
+else
+  log "ERROR: missing start-services.sh"
+fi
+EOF
+
+  if [ "$WITH_TAILSCALE" -eq 1 ]; then
+    sv_write_if_changed "$boot_dir/20-tailscale" 0700 <<'EOF'
+#!/data/data/com.termux/files/usr/bin/bash
+export PREFIX=/data/data/com.termux/files/usr
+export PATH="$PREFIX/bin:$PATH"
+
+LOG="$HOME/.local/state/openclaw-termux/boot.log"
+mkdir -p "$(dirname "$LOG")"
+log() { printf '%s [20-tailscale] %s\n' "$(date -Iseconds)" "$*" >> "$LOG"; }
+
+# TEMPORARY WORKAROUND (2026-12-23):
+# Why this exists:
+#   1. On LineageOS 24+ / Android 17 with System "Always-on VPN" enabled for
+#      Tailscale, Android's VpnManagerService.startAlwaysOnVpn launches
+#      com.tailscale.ipn/.IPNService automatically on user unlock (~7-9s into
+#      boot), right as Termux:Boot runs ~/.termux/boot/* scripts.
+#   2. Non-root Termux on Android 14-17 cannot run `ip addr show tun0` (SELinux
+#      denies untrusted_app netlink_route_socket binds), so an interface check
+#      always looks "down" and fires com.tailscale.ipn.CONNECT_VPN mid-handshake.
+#   3. In Tailscale Android <= 1.106.x (prior to tailscale-android#991), two
+#      overlapping VpnService.Builder.establish() calls (or rapid updateTUN
+#      rebuilds during boot-time Wi-Fi -> Ethernet link handoff, amplified by
+#      tailscale/tailscale#22129) hit a libtailscale/multitun.go race that leaves
+#      two /dev/tun descriptors open (tun0 + tun1) with 0 TX packets drained.
+#
+# What we are waiting for before simplifying/removing:
+#   - Tailscale Android >= 1.108.0 (shipping tailscale/tailscale-android#991,
+#     merged 2026-12-12, commit 739e00bf2712, superseding #901), which serializes
+#     multiTUN transitions under lifeMu and synchronously closes replaced TUN FDs.
+#   - Upstream fix for tailscale/tailscale#22129 (Android CGNAT single-route
+#     detection to stop per-peer VPN rebuild bursts).
+
+# Non-root end-to-end TUN data-plane check against Tailscale's local Quad100
+# responder (100.100.100.100). Succeeds only when both kernel tun* routing and
+# Tailscale's userspace TUN reader/writer are draining TX/RX packets.
+probe_tailscale_dataplane() {
+  if command -v ping >/dev/null 2>&1 && ping -c 1 -W 2 100.100.100.100 >/dev/null 2>&1; then
+    return 0
+  fi
+  timeout 2 "$PREFIX/bin/bash" -c 'exec 3<>/dev/tcp/100.100.100.100/53' >/dev/null 2>&1
+}
+
+# Serialized recovery: always DISCONNECT_VPN and wait before CONNECT_VPN so
+# pre-1.108 libtailscale closes any stale /dev/tun FDs instead of stacking tunN.
+recover_tailscale_vpn() {
+  local reason="$1"
+  log "$reason; cycling DISCONNECT_VPN -> sleep 3 -> CONNECT_VPN"
+  am broadcast -a com.tailscale.ipn.DISCONNECT_VPN -n com.tailscale.ipn/.IPNReceiver </dev/null >> "$LOG" 2>&1 || true
+  sleep 3
+  am broadcast -a com.tailscale.ipn.CONNECT_VPN -n com.tailscale.ipn/.IPNReceiver </dev/null >> "$LOG" 2>&1 || true
+  local j
+  for j in 1 2 3 4 5 6; do
+    sleep 3
+    if probe_tailscale_dataplane; then
+      log "data-plane healthy after serialized VPN cycle (attempt $j)"
+      return 0
+    fi
+  done
+  log "WARN: data-plane probe still failing after serialized VPN cycle"
+  return 1
+}
+
+# Run detached so Termux:Boot proceeds immediately to 30-sshd-ensure.
+(
+  log "waiting up to 30s for Always-on VPN data-plane (100.100.100.100) before intervening"
+  up=0
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if probe_tailscale_dataplane; then
+      log "Always-on VPN data-plane healthy at check $i (~$(( (i - 1) * 3 ))s); skipping CONNECT_VPN"
+      up=1
+      break
+    fi
+    sleep 3
+  done
+
+  if [ "$up" -eq 0 ]; then
+    recover_tailscale_vpn "Always-on VPN data-plane not ready after 30s" || exit 0
+  fi
+
+  # Post-handoff settle check (~25s later) to catch boot-time wlan0 <-> eth0
+  # link transitions that trigger updateTUN on pre-1.108 Tailscale builds.
+  sleep 25
+  if ! probe_tailscale_dataplane; then
+    sleep 3
+    if ! probe_tailscale_dataplane; then
+      recover_tailscale_vpn "data-plane wedged after boot link settle"
+    fi
+  else
+    log "post-settle data-plane check passed"
+  fi
+) </dev/null >/dev/null 2>&1 &
+EOF
+  fi
+
+  sv_write_if_changed "$boot_dir/30-sshd-ensure" 0700 <<'EOF'
+#!/data/data/com.termux/files/usr/bin/sh
+export PREFIX=/data/data/com.termux/files/usr
+export SVDIR="$PREFIX/var/service"
+export LD_PRELOAD="$PREFIX/lib/libtermux-exec-ld-preload.so"
+export PATH="$PREFIX/bin:$PATH"
+
+LOG="$HOME/.local/state/openclaw-termux/boot.log"
+mkdir -p "$(dirname "$LOG")"
+log() { printf '%s [30-sshd-ensure] %s\n' "$(date -Iseconds)" "$*" >> "$LOG"; }
+
+# Respect intentional down file
+if [ -e "$SVDIR/sshd/down" ]; then
+  log "sshd has intentional down file; leaving stopped"
+  exit 0
+fi
+
+# Give runsvdir a moment to come up after 10-start-services
+sleep 4
+
+# Remove any stray non-runsv sshd listener (digits-only /proc scan)
+for entry in /proc/[0-9]*; do
+  proc_id="${entry##*/}"
+  case "$proc_id" in
+    ''|*[!0-9]*) continue ;;
+  esac
+  [ -r "/proc/$proc_id/comm" ] || continue
+  [ "$(cat "/proc/$proc_id/comm" 2>/dev/null)" = "sshd" ] || continue
+  ppid="$(awk '/^PPid:/ {print $2}' "/proc/$proc_id/status" 2>/dev/null)"
+  if [ -n "$ppid" ] && [ -r "/proc/$ppid/comm" ] && [ "$(cat "/proc/$ppid/comm" 2>/dev/null)" = "runsv" ]; then
+    continue
+  fi
+  log "killing stray non-runsv sshd pid $proc_id (ppid=${ppid:-unknown})"
+  kill "$proc_id" 2>/dev/null || true
+done
+
+sv up sshd >> "$LOG" 2>&1 || true
+sleep 3
+status="$(sv status sshd 2>&1)"
+log "verdict: $status"
+EOF
+}
+
+# --- 6. Wake lock + authinfo check ---
+finalize_checks() {
+  log "=== 5. Wake lock & authinfo check ==="
+  if [ "$DRY_RUN" -eq 0 ] && command -v termux-wake-lock >/dev/null 2>&1; then
+    termux-wake-lock && log "ok: wake-lock acquired" || warn "termux-wake-lock failed"
+  fi
+  if [ -e "$HOME/.termux_authinfo" ]; then
+    if [ -s "$HOME/.ssh/authorized_keys" ]; then
+      warn "~/.termux_authinfo exists alongside authorized_keys; run 'passwd -d' after confirming key login"
+    else
+      warn "~/.termux_authinfo exists and authorized_keys is empty/missing; install SSH keys before retiring password"
+    fi
+  else
+    log "ok: ~/.termux_authinfo absent (password login disabled)"
+  fi
+  log "whoami=$(whoami)"
+}
+
+android_preflight
+install_packages
+install_shared_helpers
+cutover_sshd_to_runit
+install_boot_hooks
+finalize_checks
+log "Stage 1 complete (dry_run=$DRY_RUN)."

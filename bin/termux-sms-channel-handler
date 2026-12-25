@@ -1,0 +1,55 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# termux-sms-channel-handler — forwards new SMS/MMS from termux-sms-poll
+# to the OpenClaw Gateway /termux-sms-channel/inbound webhook (local or remote).
+# POSIX sh + jq + curl only (no python).
+
+set -u
+
+for tool in jq curl; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "termux-sms-channel-handler: $tool is required (pkg install $tool)" >&2; exit 1; }
+done
+
+KIND="${1:?usage: termux-sms-channel-handler <sms|mms> (message JSON on stdin)}"
+MESSAGE_JSON="$(cat)"
+OPENCLAW_CONFIG="${OPENCLAW_CONFIG:-${OPENCLAW_CONFIG_PATH:-${OPENCLAW_STATE_DIR:-$HOME/.openclaw}/openclaw.json}}"
+
+if [ -n "${TERMUX_SMS_INBOUND_URL:-}" ]; then
+  TARGET_URL="$TERMUX_SMS_INBOUND_URL"
+else
+  PORT=$(jq -r ".gateway.port // 18789" "$OPENCLAW_CONFIG" 2>/dev/null) || PORT=18789
+  case $PORT in ""|*[!0-9]*) PORT=18789 ;; esac
+  TARGET_URL="http://127.0.0.1:${PORT}/termux-sms-channel/inbound"
+fi
+
+SECRET="${TERMUX_SMS_INBOUND_SECRET:-}"
+if [ -z "$SECRET" ] && [ -f "$OPENCLAW_CONFIG" ]; then
+  SECRET=$(jq -r '.channels["termux-sms-channel"].inboundSecret // empty' "$OPENCLAW_CONFIG" 2>/dev/null) || SECRET=""
+fi
+
+if [ -z "$SECRET" ]; then
+  echo "termux-sms-channel-handler: no inbound secret (run 'openclaw termux sms setup', or set TERMUX_SMS_INBOUND_SECRET); the Gateway refuses messages without it" >&2
+  exit 1
+fi
+case $SECRET in *'"'*|*'\'*)
+  echo "termux-sms-channel-handler: the inbound secret must not contain quotes or backslashes" >&2
+  exit 1 ;;
+esac
+
+PAYLOAD=$(printf "%s" "$MESSAGE_JSON" | jq -c --arg kind "$KIND" "{kind: \$kind, message: .}" 2>/dev/null) || {
+  echo "termux-sms-channel-handler: message on stdin is not valid JSON" >&2
+  exit 1
+}
+
+tries=0
+while :; do
+  printf 'header = "x-termux-sms-secret: %s"\n' "$SECRET" | curl -sf -K - -X POST "$TARGET_URL" \
+    -H "Content-Type: application/json" \
+    --data-binary "$PAYLOAD" \
+    --max-time 5 \
+    -o /dev/null && exit 0
+  tries=$((tries + 1))
+  [ "$tries" -ge 5 ] && break
+  sleep 4
+done
+echo "termux-sms-channel-handler: webhook $TARGET_URL not accepting after $tries tries" >&2
+exit 1

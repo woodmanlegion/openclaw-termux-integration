@@ -1,0 +1,57 @@
+#!/usr/bin/env node
+/**
+ * openclaw-termux-harden — Android shared-loopback & Termux security audit CLI.
+ */
+import path from "node:path";
+import { runHardenAudit } from "../lib/harden.js";
+
+function parseArgs(argv) {
+  const opts = {
+    apply: false,
+    json: false,
+    strictAndroid: false,
+    checkLiveDaemons: true,
+    checkRootAndroid: true,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--check") opts.apply = false;
+    else if (a === "--apply") opts.apply = true;
+    else if (a === "--json") opts.json = true;
+    else if (a === "--strict-android") opts.strictAndroid = true;
+    else if (a === "--no-live") {
+      opts.checkLiveDaemons = false;
+      opts.checkRootAndroid = false;
+    } else if (a === "--home" && argv[i + 1]) opts.home = path.resolve(argv[++i]);
+    else if (a === "--prefix" && argv[i + 1]) opts.prefix = path.resolve(argv[++i]);
+    else if (a === "--state-dir" && argv[i + 1]) opts.stateDir = path.resolve(argv[++i]);
+    else if (a === "--svdir" && argv[i + 1]) opts.svdir = path.resolve(argv[++i]);
+    else if (a === "--pkg-root" && argv[i + 1]) opts.pkgRoot = path.resolve(argv[++i]);
+    else if (a === "-h" || a === "--help") {
+      console.log(`Usage: openclaw-termux-harden [--check | --apply] [--json] [--strict-android] [--no-live]
+       [--home <dir>] [--prefix <dir>] [--state-dir <dir>] [--svdir <dir>] [--pkg-root <dir>]`);
+      process.exit(0);
+    } else {
+      console.error(`openclaw-termux-harden: unknown option '${a}'`);
+      process.exit(2);
+    }
+  }
+  return opts;
+}
+
+const opts = parseArgs(process.argv.slice(2));
+const report = runHardenAudit(opts);
+
+if (opts.json) {
+  console.log(JSON.stringify(report, null, 2));
+} else {
+  for (const c of report.checks) {
+    const tag = c.status.toUpperCase().padEnd(4);
+    console.log(`[${tag}] ${c.id}: ${c.detail}`);
+  }
+  console.log(
+    `---\nsummary: pass=${report.summary.pass} fail=${report.summary.fail} warn=${report.summary.warn} fixed=${report.summary.fixed}`
+  );
+}
+
+process.exit(report.ok ? 0 : 1);
