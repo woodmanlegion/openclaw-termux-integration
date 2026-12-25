@@ -84,6 +84,8 @@ test("harden validates secondaryFrom E.164 format when configured", () => {
 
 test("resolveSafeOutboundFile allows staged inbound-termux-sms dir and rejects outside paths", () => {
   const prevState = process.env.OPENCLAW_TERMUX_STATE_DIR;
+  const prevOcState = process.env.OPENCLAW_STATE_DIR;
+  const prevHome = process.env.HOME;
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "oc-int-send-"));
   try {
     const stateDir = path.join(home, ".openclaw");
@@ -93,11 +95,17 @@ test("resolveSafeOutboundFile allows staged inbound-termux-sms dir and rejects o
     fs.writeFileSync(good, "png");
     const bad = path.join(home, "outside.png");
     fs.writeFileSync(bad, "png");
+    process.env.HOME = home;
+    process.env.OPENCLAW_STATE_DIR = stateDir;
     process.env.OPENCLAW_TERMUX_STATE_DIR = stateDir;
 
     assert.equal(resolveSafeOutboundFile(good, {}), fs.realpathSync(good));
     assert.throws(() => resolveSafeOutboundFile(bad, {}), /outside permitted sendRoots/);
   } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevOcState === undefined) delete process.env.OPENCLAW_STATE_DIR;
+    else process.env.OPENCLAW_STATE_DIR = prevOcState;
     if (prevState === undefined) delete process.env.OPENCLAW_TERMUX_STATE_DIR;
     else process.env.OPENCLAW_TERMUX_STATE_DIR = prevState;
     fs.rmSync(home, { recursive: true, force: true });
