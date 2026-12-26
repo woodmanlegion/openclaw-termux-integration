@@ -1,5 +1,7 @@
 # `openclaw-termux-integration`
 
+> **READ ALL THE WAY THROUGH — TWICE**, or have an agent walk you through the install. Several Android/Termux steps look broken if you don't expect them, and skipping one Android toggle (like battery optimization or opening Termux:Boot once) breaks unattended reboot.
+
 Zero-dependency toolkit for hosting **OpenClaw** reliably on Android/Termux under **`runit` / `termux-services`** — no Python required and zero duplicated patch code.
 
 ## Two Entrypoints, One Package
@@ -11,10 +13,10 @@ Zero-dependency toolkit for hosting **OpenClaw** reliably on Android/Termux unde
 
 ## Prerequisites (once on the phone)
 
-- Android with **Termux**, **Termux:Boot**, and **Termux:API** from F-Droid/GitHub (matching signing keys).
+- Android with **Termux**, **Termux:Boot**, and **Termux:API** from F-Droid/GitHub (matching signing keys — never mix with Play Store builds).
 - Open **Termux:Boot** once so Android clears `stopped=true`.
-- Disable battery optimization for Termux, Termux:Boot, Termux:API (and Tailscale if used).
-- Optional root (`Magisk` `su`) for unattended Doze checks, Always-on VPN checks, and inbound MMS.
+- Disable battery optimization ("Allow always running in the background") for **Termux**, **Termux:Boot**, **Termux:API** (and **Tailscale** if used). *(Note: clearing Termux storage silently removes `com.termux` from the exemption list.)*
+- Optional root (`Magisk` `su`) for unattended Doze checks, Always-on VPN recovery, and inbound MMS.
 - SSH bootstrap: `pkg install openssh`, `passwd` (temporary), `ssh-copy-id -p 8022 <user>@<phone>`, verify key login, then `passwd -d`.
 
 ## Install
@@ -26,6 +28,7 @@ git clone https://github.com/<owner>/openclaw-termux-integration.git
 cd openclaw-termux-integration
 
 # 1. Prep — Termux baseline packages (includes vim, tmux, jq, rsync, curl), runit/sv helpers, boot hooks
+#    Add --with-tailscale if running Tailscale Android on LineageOS 24 (multiTUN watchdog)
 ./bin/openclaw-termux prep --dry-run
 ./bin/openclaw-termux prep
 
@@ -35,8 +38,6 @@ cd openclaw-termux-integration
 #    (Or run substeps individually: patch --dry-run, patch, probe, install env --write, install status)
 
 # 3. Interactive onboarding (writes ~/.openclaw/openclaw.json)
-#    Under OPENCLAW_SUPERVISOR_MODE=external, onboard exits into TUI with
-#    ECONNREFUSED until the runit service starts in step 4 — that is expected.
 openclaw onboard
 
 # 4. Supervisor plugin — validate, install, create runit services, and start
@@ -52,6 +53,17 @@ openclaw termux status
 ```
 
 Reboot the phone and verify both SSH and `http://127.0.0.1:18789/readyz` (`HTTP 200`) return unattended.
+
+## What Looks Weird (But Is Expected)
+
+| What you see | Why it's normal / what to do |
+|---|---|
+| `esbuild` / `protobufjs` install scripts blocked during `npm install` | Expected with `--allow-scripts=openclaw` on npm 12+; OpenClaw runs cleanly without them. |
+| `openclaw onboard` (or bare `openclaw`) jumps into `tui` with `ECONNREFUSED 127.0.0.1:18789` | Under `OPENCLAW_SUPERVISOR_MODE=external`, onboarding writes `openclaw.json` and skips starting the Gateway — press Ctrl+C and continue to step 4 (`openclaw termux start`). |
+| `openclaw gateway status\|start\|stop\|install` says `Gateway service install not supported on android` | OpenClaw only bundles `systemd`/`launchd`/`schtasks`. Always manage the Gateway with **`openclaw termux start\|stop\|restart\|status\|logs`**, never raw `openclaw gateway`. |
+| `openclaw doctor --fix` warns about SQLite snapshot `FICLONE: Permission denied \| EACCES` | Android SELinux/filesystem limitation; use `openclaw termux backup` (`VACUUM INTO` + `PRAGMA integrity_check`) instead. |
+| `openclaw plugins registry --refresh` refuses while running | Offline-only command — run `openclaw termux stop`, refresh, then `openclaw termux start`. |
+| `harden --check` mentions `root/other-owned protected by 0700 parent` | Inbound MMS attachments extracted via `su` are root-owned; they sit inside `0700` dirs and staged copies in `~/.openclaw/media/inbound-termux-sms/` are `0600` Termux-UID-owned. |
 
 ## Optional Native SIM SMS/MMS
 
