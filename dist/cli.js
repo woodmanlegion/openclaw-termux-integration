@@ -89,7 +89,7 @@ function pruneDirByAge(dir, keepName, maxAgeMs) {
  * so `openclaw plugins update --all` replacing extensions/ mid-upgrade never breaks the runner.
  */
 function stageDurableUpgrader(p) {
-  let pluginName = "openclaw-termux-plugin";
+  let pluginName = "openclaw-termux-integration";
   try {
     pluginName = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8")).name || pluginName;
   } catch {}

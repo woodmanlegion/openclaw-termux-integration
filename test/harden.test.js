@@ -85,7 +85,7 @@ test("flags non-loopback bind, stray boot backups, authinfo, and weak SMS loopba
         channels: {
           "termux-sms-channel": { enabled: true, inboundSecret: "short", allowFrom: "", eavesdropToken: "tiny" },
         },
-        plugins: { entries: { "openclaw-termux-plugin": { config: { sendRoots: "/sdcard" } } } },
+        plugins: { entries: { "openclaw-termux-integration": { config: { sendRoots: "/sdcard" } } } },
       }),
       { mode: 0o600 }
     );

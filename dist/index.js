@@ -5,7 +5,7 @@ import { setSmsRuntime, getSmsRuntimeOptional } from "./runtime-setter.js";
 import { sendMms } from "./outbound.js";
 
 export default defineChannelPluginEntry({
-  id: "openclaw-termux-plugin",
+  id: "openclaw-termux-integration",
   name: "Termux Supervisor & SMS/MMS",
   description:
     "Termux runit external supervisor ('openclaw termux ...'), native Android SIM SMS/MMS channel (local or SSH transport), /eavesdrop viewer, and termux_mms_send tool.",

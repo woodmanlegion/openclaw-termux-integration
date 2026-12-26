@@ -25,7 +25,7 @@ const MIME_MAP = {
 };
 
 const { setRuntime, getRuntime } = createPluginRuntimeStore({
-  pluginId: "openclaw-termux-plugin",
+  pluginId: "openclaw-termux-integration",
   errorMessage: "Termux SMS/MMS runtime not initialized",
 });
 
@@ -591,7 +591,7 @@ function registerRoutesOnce(runtime) {
   routesRegistered = true;
 
   registerPluginHttpRoute({
-    pluginId: "openclaw-termux-plugin",
+    pluginId: "openclaw-termux-integration",
     path: "/termux-sms-channel/inbound",
     auth: "plugin",
     handler: (req, res) => {
@@ -650,7 +650,7 @@ function registerRoutesOnce(runtime) {
   });
 
   registerPluginHttpRoute({
-    pluginId: "openclaw-termux-plugin",
+    pluginId: "openclaw-termux-integration",
     path: "/eavesdrop",
     auth: "plugin",
     handler: (req, res) => {
@@ -686,7 +686,7 @@ function registerRoutesOnce(runtime) {
   });
 
   registerPluginHttpRoute({
-    pluginId: "openclaw-termux-plugin",
+    pluginId: "openclaw-termux-integration",
     path: "/eavesdrop/events",
     auth: "plugin",
     handler: (req, res) => {
@@ -710,7 +710,7 @@ function registerRoutesOnce(runtime) {
   });
 
   registerPluginHttpRoute({
-    pluginId: "openclaw-termux-plugin",
+    pluginId: "openclaw-termux-integration",
     path: "/eavesdrop/media",
     auth: "plugin",
     handler: (req, res) => {
