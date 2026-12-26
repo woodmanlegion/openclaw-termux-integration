@@ -368,7 +368,32 @@ export function registerTermuxCli({ program }) {
 
   root
     .command("stop")
-    .description("Write persistent down file, stop runit service, and wait for lock release (escalates to force-stop)")
+    .description("Stop runit service until start or reboot (matches systemd stop; use 'disable' to stay off across reboot)")
+    .option("--timeout <sec>", "Seconds to wait before escalating to sv force-stop", "20")
+    .option("--persist", "Also write persistent down file (same as 'openclaw termux disable')")
+    .action(async (opts) => {
+      const stopTimeoutSec = Math.max(1, Number(opts.timeout) || 20);
+      const writeDown = Boolean(opts.persist);
+      const res = await stopServiceBounded(process.env, { stopTimeoutSec, writeDown });
+      if (!res.stopped) {
+        throw new Error(
+          res.paths.serviceName + " failed to stop cleanly or release gateway.state.lock after escalation"
+        );
+      }
+      process.stdout.write(
+        "[termux] " +
+          res.paths.serviceName +
+          " stopped cleanly" +
+          (res.escalated ? " (escalated to sv force-stop)" : "") +
+          (writeDown
+            ? " — down file written (stays off across reboot until 'openclaw termux start' or 'enable').\n"
+            : " (will resume on reboot; use 'openclaw termux disable' to stay off across reboot).\n")
+      );
+    });
+
+  root
+    .command("disable")
+    .description("Write persistent down file and stop runit service (stays off across reboot)")
     .option("--timeout <sec>", "Seconds to wait before escalating to sv force-stop", "20")
     .action(async (opts) => {
       const stopTimeoutSec = Math.max(1, Number(opts.timeout) || 20);
@@ -381,10 +406,20 @@ export function registerTermuxCli({ program }) {
       process.stdout.write(
         "[termux] " +
           res.paths.serviceName +
-          " stopped cleanly" +
+          " disabled and stopped" +
           (res.escalated ? " (escalated to sv force-stop)" : "") +
-          " — down file written.\n"
+          " — down file written (stays off across reboot).\n"
       );
+    });
+
+  root
+    .command("enable")
+    .description("Remove persistent down file so runit starts the Gateway on next boot (does not start now)")
+    .action(() => {
+      const p = resolveTermuxPaths();
+      const downPath = path.join(p.svdir, p.serviceName, "down");
+      fs.rmSync(downPath, { force: true });
+      process.stdout.write("[termux] " + p.serviceName + " enabled for next boot (run 'openclaw termux start' to start now).\n");
     });
 
   root

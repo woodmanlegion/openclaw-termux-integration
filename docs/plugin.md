@@ -9,7 +9,8 @@
 ## Key Fixes Carried Forward & Hardened
 
 1. **Decoupled Core Supervision vs Optional SMS/MMS:**
-   - Full `openclaw termux setup | start | stop | restart | status | logs | patch | probe | env | doctor | backup | restore | update` surface works without `termux-sms` installed.
+   - Full `openclaw termux setup | start | stop | restart | enable | disable | status | logs | patch | probe | env | doctor | backup | restore | update` surface works without `termux-sms` installed.
+   - `stop` stops without writing `down` (matching `systemd`: reboot restarts the service); `disable` (or `stop --persist`) writes `down` to stay stopped across reboot; `enable` / `start` removes `down`. Upgrades and initial `setup` still hold `down` until ready.
    - `openclaw termux sms off` sets `paused: true` instead of `enabled: false` so OpenClaw never disables the whole plugin.
 2. **Stuck-Shutdown Overlap Guard (`2026-12-09` fix):**
    - `stop` and `restart` poll **both** `sv status` exit **and** `gateway.state.lock` release up to `--stop-timeout` (default `20s`), escalating to `sv force-stop` if hung so an old Gateway never overlaps a new one.
