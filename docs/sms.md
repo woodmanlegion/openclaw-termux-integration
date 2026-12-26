@@ -1,5 +1,7 @@
 # Optional Native SIM SMS/MMS Activation & Re-Hardening (`sms`)
 
+> **Tested environment & carrier caveat:** `termux-sms` was developed and tested on **Termux + LineageOS (Android 17, rooted)** on **AT&T US**. MMS is the most carrier- and ROM-sensitive part: AT&T uses an MMS proxy (`proxy.mobile.att.net:80`), while T-Mobile US and Verizon US typically leave the proxy blank, and MVNOs vary further. Adjust `MMSC`, `PROXY_IP`, `PROXY_PORT`, and (if needed) `INTERFACE` in `~/.config/termux-sms/config` for your carrier.
+
 Core OpenClaw supervision and hardening are SIM-independent. When you want native SMS/MMS on a phone with an active SIM:
 
 1. Install the standalone `termux-sms` companion (pure shell + `jq` + `curl` + `termux-api` + `su`, no Python) so `tsms-send` and `termux-sms-poll` are available in `~/.local/bin/` and under `runsv`.
