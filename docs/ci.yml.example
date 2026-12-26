@@ -18,7 +18,7 @@ jobs:
           node --check bin/openclaw-termux-harden
           node --check lib/harden.js
           node --check lib/doctor-warnings.js
-          node --check test/phase4.test.js
+          node --check test/harden.test.js
       - name: Unit tests
         run: npm test
       - name: Verify npm pack allowlist

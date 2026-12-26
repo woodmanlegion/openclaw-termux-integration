@@ -139,7 +139,7 @@ export function smsHandlerEntryName(p) {
   return "termux-sms-channel-handler-" + tag.replace(/[^A-Za-z0-9._-]/g, "-");
 }
 
-export function findStage2Installer(env = process.env, home = env.HOME || os.homedir()) {
+export function findInstaller(env = process.env, home = env.HOME || os.homedir()) {
   const candidates = [
     env.OPENCLAW_TERMUX_INSTALL_BIN || null,
     path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "bin", "openclaw-termux-install"),
@@ -152,7 +152,7 @@ export function findStage2Installer(env = process.env, home = env.HOME || os.hom
   return null;
 }
 
-export function readPhase2Receipt(p) {
+export function readPatchReceipt(p) {
   const receiptPath = path.join(p.pkgRoot, PATCH_RECEIPT_FILE);
   try {
     const receipt = JSON.parse(fs.readFileSync(receiptPath, "utf8"));
@@ -213,7 +213,7 @@ export function resolveTermuxPaths(env = process.env) {
     logcatDir: path.join(home, ".termux", "logs"),
     backupDir: path.join(home, ".local", "state", "openclaw-termux", "backups"),
     userBin: path.join(home, ".local", "bin"),
-    stage2Bin: findStage2Installer(env, home),
+    installerBin: findInstaller(env, home),
     workspace,
     workspaceBin: path.join(workspace, "bin"),
     smsHandlersDir: path.join(home, ".config", "termux-sms", "handlers.d"),

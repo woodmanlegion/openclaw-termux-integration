@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# openclaw-termux-1-prep — Phase 1: Termux & runit substrate provisioner
+# openclaw-termux-1-prep — Termux & runit substrate provisioner
 #
 # Pure bash (no Node or OpenClaw assumed). Safe to re-run (idempotent).
 # Compatible with downstream runit services (OpenClaw Gateway, logcat-persist,
@@ -43,7 +43,7 @@ export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 export SVDIR="${SVDIR:-$PREFIX/var/service}"
 export LOGDIR="${LOGDIR:-$PREFIX/var/log}"
 export DRY_RUN
-LOG_PREFIX="[stage-1-prep]"
+LOG_PREFIX="[prep]"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HELPER_SRC=""
@@ -519,4 +519,4 @@ install_shared_helpers
 cutover_sshd_to_runit
 install_boot_hooks
 finalize_checks
-log "Stage 1 complete (dry_run=$DRY_RUN)."
+log "Prep complete (dry_run=$DRY_RUN)."

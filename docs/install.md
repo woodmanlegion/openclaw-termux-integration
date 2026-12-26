@@ -1,14 +1,14 @@
-# Stage 2 (`openclaw-termux-2-install`) — OpenClaw Install, Audited Patches & Behavioural Probes
+# OpenClaw Install, Audited Patches & Behavioural Probes (`install`)
 
-Goal: bridge a Phase 1 (`openclaw-termux-1-prep`) Termux substrate to a **patched, behaviour-verified offline OpenClaw installation** before any third-party OpenClaw plugin is loaded.
+Goal: bridge a Termux + `runit` substrate to a **patched, behaviour-verified offline OpenClaw installation** before any third-party OpenClaw plugin is loaded.
 
 ---
 
-## Why Phase 2 Is Standalone (Pure `node:*` Stdlib)
+## Why the Installer Is Standalone (Pure `node:*` Stdlib)
 
-Every `npm install -g openclaw@<version>` replaces `$PREFIX/lib/node_modules/openclaw/dist/` with unpatched upstream files. Because Android kernels lacking `CONFIG_PID_NS` (`/proc/self/ns/pid` → `ENOENT`) break SQLite state-ownership and maintenance leases *before* an OpenClaw plugin CLI can load, the patch/probe engine installs outside OpenClaw at `~/.local/libexec/openclaw-termux/stage-2/` (with a wrapper or direct CLI invocation).
+Every `npm install -g openclaw@<version>` replaces `$PREFIX/lib/node_modules/openclaw/dist/` with unpatched upstream files. Because Android kernels lacking `CONFIG_PID_NS` (`/proc/self/ns/pid` → `ENOENT`) break SQLite state-ownership and maintenance leases *before* an OpenClaw plugin CLI can load, the patch/probe engine runs standalone outside OpenClaw (`bin/openclaw-termux-install`).
 
-Downstream Phase 3 (`openclaw-termux-3-plugin`) delegates `patch` / `doctor` / `update` checks to this single canonical engine rather than duplicating patch files.
+The supervisor plugin (`openclaw termux ...`) delegates `patch` / `doctor` / `update` checks to this single canonical engine rather than duplicating patch files.
 
 ---
 

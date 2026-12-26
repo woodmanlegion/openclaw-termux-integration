@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # openclaw-termux-upgrade — Detached offline upgrader & profile-scoped VACUUM INTO backup/restore.
 #
-# Delegates patching and post-patch behavioural probes to Phase 2's canonical host tool
+# Delegates patching and post-patch behavioural probes to the canonical openclaw-termux-install tool
 # (~/.local/bin/openclaw-termux-install) so patches are never duplicated across repos.
 
 set -euo pipefail
@@ -126,14 +126,14 @@ ensure_env() {
   fi
 }
 
-run_phase2_patch_and_probe() {
+run_patch_and_probe() {
   if [[ ! -x "$INSTALL_TOOL" ]]; then
-    log "ERROR: Phase 2 installer/patcher not found at $INSTALL_TOOL"
+    log "ERROR: installer/patcher not found at $INSTALL_TOOL"
     exit 1
   fi
   log "Delegating patch step to $INSTALL_TOOL..."
   "$INSTALL_TOOL" patch --pkg-root "$OPENCLAW_PKG" --prefix "$PREFIX"
-  log "Running Phase 2 behavioural probes..."
+  log "Running behavioural probes..."
   "$INSTALL_TOOL" probe --pkg-root "$OPENCLAW_PKG" --prefix "$PREFIX"
 }
 
@@ -394,7 +394,7 @@ case "$cmd" in
     if [[ "$dry_run" -eq 1 ]]; then
       echo "=== openclaw termux update --dry-run ==="
       echo "Current: $cur_ver | Target: $resolved_ver ($TARGET_SOURCE) | Service: $OC_SERVICE | Installer: $INSTALL_TOOL"
-      echo "Steps: bounded stop (${STOP_TIMEOUT_SEC}s -> force-stop) -> VACUUM INTO backup -> npm install -> Phase 2 patch + probe -> doctor --fix -> start -> /readyz (${READYZ_TIMEOUT_SEC}s)"
+      echo "Steps: bounded stop (${STOP_TIMEOUT_SEC}s -> force-stop) -> VACUUM INTO backup -> npm install -> patch + probe -> doctor --fix -> start -> /readyz (${READYZ_TIMEOUT_SEC}s)"
       exit 0
     fi
 
@@ -425,7 +425,7 @@ case "$cmd" in
 
     npm_install_openclaw "$resolved_ver"
     installed_ver=$(node -e 'console.log(require(process.argv[1]+"/package.json").version)' "$OPENCLAW_PKG")
-    run_phase2_patch_and_probe
+    run_patch_and_probe
 
     ensure_env
     log "Updating installed plugins offline..."

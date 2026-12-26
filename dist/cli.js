@@ -7,7 +7,7 @@ import {
   probeLocalHttpJson,
   readGatewayPort,
   readGatewayOwner,
-  readPhase2Receipt,
+  readPatchReceipt,
   smsHandlerEntryName,
 } from "./runit.js";
 import { hasLocalTsmsSend } from "./outbound.js";
@@ -141,7 +141,7 @@ function buildTermuxChildEnv(p, baseEnv = process.env) {
     OPENCLAW_TERMUX_STATE_DIR: p.stateDir,
     OPENCLAW_TERMUX_CONFIG_PATH: p.configPath,
     OPENCLAW_TERMUX_SERVICE: p.serviceName,
-    ...(p.stage2Bin ? { OPENCLAW_TERMUX_INSTALL_BIN: p.stage2Bin } : {}),
+    ...(p.installerBin ? { OPENCLAW_TERMUX_INSTALL_BIN: p.installerBin } : {}),
     ...(!p.profile && !p.isDefaultProfile
       ? { OPENCLAW_STATE_DIR: p.stateDir, OPENCLAW_CONFIG_PATH: p.configPath }
       : {}),
@@ -240,14 +240,14 @@ export function registerTermuxCli({ program }) {
 
   root
     .command("status")
-    .description("Show Termux runit services, Gateway readiness, Phase 2 patch receipt, and optional SMS state")
+    .description("Show Termux runit services, Gateway readiness, patch receipt, and optional SMS state")
     .option("--json", "Emit machine-readable JSON")
     .action(async (opts) => {
       const p = resolveTermuxPaths();
       const owner = readGatewayOwner(p);
       const configuredPort = readGatewayPort(p);
       const port = owner.alive && owner.port ? owner.port : configuredPort;
-      const receipt = readPhase2Receipt(p);
+      const receipt = readPatchReceipt(p);
       const [services, healthz, readyz] = await Promise.all([
         querySvStatus(),
         probeLocalHttpJson(port, "/healthz"),
@@ -261,7 +261,7 @@ export function registerTermuxCli({ program }) {
         arch: process.arch,
         supervisorMode: process.env.OPENCLAW_SUPERVISOR_MODE || "unset",
         openclaw: { pkgRoot: p.pkgRoot, source: p.pkgSource, version: p.pkgVersion, npmPrefix: p.npmPrefix },
-        phase2: { installerBin: p.stage2Bin, patchReceipt: receipt },
+        installer: { installerBin: p.installerBin, patchReceipt: receipt },
         gatewayPort: port,
         services,
         profile: {
@@ -441,21 +441,21 @@ export function registerTermuxCli({ program }) {
 
   root
     .command("patch")
-    .description("Delegate Android dist/ patching to Phase 2's canonical openclaw-termux-install")
+    .description("Apply Android compatibility patches via openclaw-termux-install")
     .argument("[modules...]", "Optional patch names")
     .option("--dry-run", "Preview without mutating dist/")
     .option("--include-optional", "Include optional patches")
     .action(async (modules, opts) => {
       const p = resolveTermuxPaths();
-      if (!p.stage2Bin) {
-        throw new Error("Phase 2 tool openclaw-termux-install not found (install openclaw-termux-2-install first).");
+      if (!p.installerBin) {
+        throw new Error("openclaw-termux-install not found.");
       }
       const args = ["patch", "--pkg-root", p.pkgRoot, "--prefix", p.prefix];
       if (opts.dryRun) args.push("--dry-run");
       if (opts.includeOptional) args.push("--include-optional");
       if (Array.isArray(modules) && modules.length > 0) args.push(...modules);
       await new Promise((resolve, reject) => {
-        const child = spawn(p.stage2Bin, args, { stdio: "inherit", env: buildTermuxChildEnv(p) });
+        const child = spawn(p.installerBin, args, { stdio: "inherit", env: buildTermuxChildEnv(p) });
         child.on("error", reject);
         child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error("patch exited " + code))));
       });
@@ -463,17 +463,17 @@ export function registerTermuxCli({ program }) {
 
   root
     .command("probe")
-    .description("Run Phase 2's live behavioural probes against the installed OpenClaw package")
+    .description("Run live behavioural probes via openclaw-termux-install")
     .option("--json", "Emit JSON output")
     .action(async (opts) => {
       const p = resolveTermuxPaths();
-      if (!p.stage2Bin) {
-        throw new Error("Phase 2 tool openclaw-termux-install not found.");
+      if (!p.installerBin) {
+        throw new Error("openclaw-termux-install not found.");
       }
       const args = ["probe", "--pkg-root", p.pkgRoot, "--prefix", p.prefix];
       if (opts.json) args.push("--json");
       await new Promise((resolve, reject) => {
-        const child = spawn(p.stage2Bin, args, { stdio: "inherit", env: buildTermuxChildEnv(p) });
+        const child = spawn(p.installerBin, args, { stdio: "inherit", env: buildTermuxChildEnv(p) });
         child.on("error", reject);
         child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error("probe exited " + code))));
       });
@@ -498,11 +498,11 @@ export function registerTermuxCli({ program }) {
 
   root
     .command("doctor")
-    .description("Check Phase 2 patch receipt freshness, then run openclaw doctor with Termux env")
+    .description("Check patch receipt freshness, then run openclaw doctor with Termux env")
     .option("--fix", "Pass --fix to openclaw doctor")
     .action(async (opts) => {
       const p = resolveTermuxPaths();
-      const receipt = readPhase2Receipt(p);
+      const receipt = readPatchReceipt(p);
       if (!receipt.fresh) {
         process.stdout.write(
           "[termux] WARN: patch receipt is stale/missing (" +
@@ -553,7 +553,7 @@ export function registerTermuxCli({ program }) {
 
   root
     .command("update")
-    .description("Run tmux-safe detached upgrade (backup -> install -> Phase 2 patch/probe -> doctor --fix -> /readyz 180s)")
+    .description("Run tmux-safe detached upgrade (backup -> install -> patch/probe -> doctor --fix -> /readyz 180s)")
     .argument("[version]", "Optional exact version or npm dist-tag")
     .option("--latest", "Install npm dist-tag 'latest'")
     .option("--dry-run", "Preview upgrade steps without modifying state")

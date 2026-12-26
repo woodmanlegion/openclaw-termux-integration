@@ -30,12 +30,12 @@ function usage() {
   process.stdout.write(`openclaw-termux v${pkgVersion()} — unified Android/Termux toolchain for OpenClaw
 
 Usage:
-  openclaw-termux prep [args...]       Stage 1: Termux packages, runit/sv, boot hooks
-  openclaw-termux install [args...]    Stage 2: Install/patch/probe OpenClaw
-  openclaw-termux patch [args...]      Stage 2 shortcut: apply Android compatibility patches
-  openclaw-termux probe [args...]      Stage 2 shortcut: run live post-patch probes
-  openclaw-termux harden [args...]     Stage 4: Audit/apply shared-loopback & permission checks
-  openclaw-termux upgrade [args...]    Stage 3: Run tmux-safe detached upgrade runner
+  openclaw-termux prep [args...]       Install Termux packages, runit/sv helpers, and boot hooks
+  openclaw-termux install [args...]    Install OpenClaw, apply patches, write .env, and run probes
+  openclaw-termux patch [args...]      Apply Android compatibility patches to dist/
+  openclaw-termux probe [args...]      Run live post-patch behavioural probes
+  openclaw-termux harden [args...]     Audit/apply shared-loopback & permission checks
+  openclaw-termux upgrade [args...]    Run tmux-safe detached upgrade runner
   openclaw-termux version              Print package version
   openclaw-termux help                 Show this help
 
@@ -77,9 +77,12 @@ switch (sub) {
   case "prep":
     runScript("openclaw-termux-1-prep", rest, false);
     break;
-  case "install":
-    runScript("openclaw-termux-install", rest, true);
+  case "install": {
+    const installArgs =
+      rest.length === 0 || rest[0].startsWith("-") ? ["install", ...rest] : rest;
+    runScript("openclaw-termux-install", installArgs, true);
     break;
+  }
   case "patch":
     runScript("openclaw-termux-install", ["patch", ...rest], true);
     break;

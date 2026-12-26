@@ -1,6 +1,6 @@
-# Optional Stage 5 — Native SIM SMS/MMS Activation & Re-Hardening
+# Optional Native SIM SMS/MMS Activation & Re-Hardening (`sms`)
 
-Core Stages 1–4 are SIM-independent. When you want native SMS/MMS on a phone with an active SIM:
+Core OpenClaw supervision and hardening are SIM-independent. When you want native SMS/MMS on a phone with an active SIM:
 
 1. Install the standalone `termux-sms` companion (pure shell + `jq` + `curl` + `termux-api` + `su`, no Python) so `tsms-send` and `termux-sms-poll` are available in `~/.local/bin/` and under `runsv`.
 2. Verify Termux:API runtime permissions (`READ_SMS`, `SEND_SMS`, `READ_PHONE_STATE`, `READ_CONTACTS`) and mobile data (needed for MMS).

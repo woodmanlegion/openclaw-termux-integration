@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * openclaw-termux-install — Phase 2 CLI: OpenClaw installation, audited Android patches,
+ * openclaw-termux-install — OpenClaw installation, audited Android patches,
  * post-patch behavioural probes, and external-supervisor environment helper.
  *
  * Commands:

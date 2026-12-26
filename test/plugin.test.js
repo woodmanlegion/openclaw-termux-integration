@@ -7,7 +7,7 @@ import {
   buildOpenClawRunScript,
   resolveOpenClawProfile,
   waitForServiceStopped,
-  readPhase2Receipt,
+  readPatchReceipt,
 } from "../dist/runit.js";
 import { compareVersions, newestVersion } from "../lib/version.js";
 
@@ -23,7 +23,7 @@ test("profile resolution maps default and named profiles to isolated runit servi
   assert.equal(named.stateDir, "/home/tester/.openclaw-work");
 });
 
-test("buildOpenClawRunScript exports external-supervisor env and includes Phase 2 receipt self-heal", () => {
+test("buildOpenClawRunScript exports external-supervisor env and includes receipt self-heal", () => {
   const script = buildOpenClawRunScript({
     prefix: "/data/data/com.termux/files/usr",
     home: "/data/data/com.termux/files/home",
@@ -65,11 +65,11 @@ test("waitForServiceStopped escalates to sv force-stop when process stays stuck"
   assert.deepEqual(calls, [["force-stop", "openclaw"]]);
 });
 
-test("readPhase2Receipt detects fresh vs stale version mismatch", () => {
+test("readPatchReceipt detects fresh vs stale version mismatch", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-p3-rcpt-"));
   try {
     fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ version: "2026.12.20" }));
-    assert.equal(readPhase2Receipt({ pkgRoot: dir, pkgVersion: "2026.12.20" }).fresh, false);
+    assert.equal(readPatchReceipt({ pkgRoot: dir, pkgVersion: "2026.12.20" }).fresh, false);
 
     fs.writeFileSync(
       path.join(dir, ".openclaw-termux-patches.json"),
@@ -80,11 +80,11 @@ test("readPhase2Receipt detects fresh vs stale version mismatch", () => {
         patches: [{ name: "pid-ns-unsupported" }],
       })
     );
-    const ok = readPhase2Receipt({ pkgRoot: dir, pkgVersion: "2026.12.20" });
+    const ok = readPatchReceipt({ pkgRoot: dir, pkgVersion: "2026.12.20" });
     assert.equal(ok.fresh, true);
     assert.equal(ok.patchCount, 1);
 
-    const stale = readPhase2Receipt({ pkgRoot: dir, pkgVersion: "2026.12.21" });
+    const stale = readPatchReceipt({ pkgRoot: dir, pkgVersion: "2026.12.21" });
     assert.equal(stale.fresh, false);
     assert.equal(stale.reason, "version-mismatch");
   } finally {

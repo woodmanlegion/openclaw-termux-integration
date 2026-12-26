@@ -1,4 +1,4 @@
-# Stage 1 (`openclaw-termux-1-prep`) — Termux & `runit` Substrate
+# Termux & `runit` Substrate (`prep`)
 
 Goal: after an unattended Android reboot, with no human touching the phone, the device returns reachable over SSH on port `8022` under a supervised `runit` (`runsvdir`) tree with exported `SVDIR` and `LD_PRELOAD`, wake-lock held, and Android Doze exemptions in place.
 

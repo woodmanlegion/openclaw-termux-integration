@@ -1,10 +1,10 @@
-# Stage 3 (`openclaw-termux-3-plugin`) — External-Supervisor Plugin, Detached Upgrades & Optional SMS
+# External-Supervisor Plugin, Detached Upgrades & Optional SMS (`plugin`)
 
-## Architecture (Model A/C — Zero Patch Duplication)
+## Architecture (Single-Owner — Zero Patch Duplication)
 
-- **Phase 1 (`openclaw-termux-1-prep`)** owns the bare Termux + `runit` substrate (`SVDIR`, `LD_PRELOAD`, `sshd`, boot hooks).
-- **Phase 2 (`openclaw-termux-2-install`)** owns OpenClaw package installation, audited Android `dist/` patches, `.openclaw-termux-patches.json` receipt, and behavioural probes (`~/.local/bin/openclaw-termux-install`).
-- **Phase 3 (`openclaw-termux-3-plugin`, this repo)** provides the OpenClaw plugin surface (`openclaw termux ...`) and delegates all patch/probe work to Phase 2.
+- **Prep (`bin/openclaw-termux-1-prep`)** owns the bare Termux + `runit` substrate (`SVDIR`, `LD_PRELOAD`, `sshd`, boot hooks).
+- **Installer (`bin/openclaw-termux-install`)** owns OpenClaw package installation, audited Android `dist/` patches, `.openclaw-termux-patches.json` receipt, and behavioural probes.
+- **Plugin (`dist/*`)** provides the OpenClaw plugin surface (`openclaw termux ...`) and delegates all patch/probe work to `openclaw-termux-install`.
 
 ## Key Fixes Carried Forward & Hardened
 
@@ -26,6 +26,6 @@
 ## Gate 3 Acceptance Criteria
 
 - [ ] `openclaw plugins install <path>` succeeds offline with clean peer symlink and registry record.
-- [ ] `openclaw termux setup` creates `$SVDIR/openclaw` (+ `svlogd -tt` logger and `logcat-persist`) without clobbering Phase 1 boot hooks.
+- [ ] `openclaw termux setup` creates `$SVDIR/openclaw` (+ `svlogd -tt` logger and `logcat-persist`) without clobbering existing boot hooks.
 - [ ] `openclaw termux start`, `status`, `stop`, and `restart` pass with verified `gateway.state.lock` release and zero overlapping Gateway processes.
 - [ ] Detached `openclaw-termux-upgrade` backup + restore round-trip and `update --dry-run` succeed cleanly (and `tmux`-hosted `update --force` returns `/readyz 200`).

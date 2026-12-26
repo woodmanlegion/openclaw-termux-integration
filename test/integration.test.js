@@ -12,14 +12,14 @@ import {
   resolveChannelTag,
   npmInstallScriptFlags,
 } from "../lib/version.js";
-import { findStage2Installer } from "../dist/runit.js";
+import { findInstaller } from "../dist/runit.js";
 import { resolveSafeOutboundFile } from "../dist/outbound.js";
 import { runHardenAudit } from "../lib/harden.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(ROOT, "bin", "openclaw-termux");
 
-test("unified lib/version.js exports both Phase 2 and Phase 3 APIs and works as CLI", () => {
+test("unified lib/version.js exports all version/channel/npm APIs and works as CLI", () => {
   assert.equal(CHANNEL_TO_TAG.stable, "latest");
   assert.equal(resolveChannelTag("beta"), "beta");
   assert.deepEqual(npmInstallScriptFlags("12.2.3"), ["--allow-scripts=openclaw"]);
@@ -39,10 +39,23 @@ test("unified bin/openclaw-termux dispatches version, help, and harden --help", 
   assert.match(help, /openclaw-termux harden/);
   const hHelp = execFileSync(process.execPath, [CLI, "harden", "--help"], { encoding: "utf8" });
   assert.match(hHelp, /--check/);
+  const fakePkg = fs.mkdtempSync(path.join(os.tmpdir(), "oc-int-dry-"));
+  try {
+    fs.mkdirSync(path.join(fakePkg, "dist"));
+    fs.writeFileSync(path.join(fakePkg, "package.json"), JSON.stringify({ version: "2026.12.20" }));
+    const iHelp = execFileSync(process.execPath, [CLI, "install", "--help"], { encoding: "utf8" });
+    assert.match(iHelp, /Usage: openclaw-termux-install/);
+    const pDry = execFileSync(process.execPath, [CLI, "patch", "--dry-run", "--pkg-root", fakePkg], {
+      encoding: "utf8",
+    });
+    assert.match(pDry, /dry-run/i);
+  } finally {
+    fs.rmSync(fakePkg, { recursive: true, force: true });
+  }
 });
 
-test("findStage2Installer prefers integrated bin/openclaw-termux-install when env unset", () => {
-  const found = findStage2Installer({}, path.join(os.tmpdir(), "nonexistent-home-oc"));
+test("findInstaller prefers integrated bin/openclaw-termux-install when env unset", () => {
+  const found = findInstaller({}, path.join(os.tmpdir(), "nonexistent-home-oc"));
   assert.equal(found, path.join(ROOT, "bin", "openclaw-termux-install"));
 });
 
