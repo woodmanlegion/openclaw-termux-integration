@@ -45,10 +45,12 @@ test("unified bin/openclaw-termux dispatches version, help, and harden --help", 
     fs.writeFileSync(path.join(fakePkg, "package.json"), JSON.stringify({ version: "2026.12.20" }));
     const iHelp = execFileSync(process.execPath, [CLI, "install", "--help"], { encoding: "utf8" });
     assert.match(iHelp, /Usage: openclaw-termux-install/);
-    const pDry = execFileSync(process.execPath, [CLI, "patch", "--dry-run", "--pkg-root", fakePkg], {
-      encoding: "utf8",
-    });
-    assert.match(pDry, /dry-run/i);
+    const pDry = execFileSync(
+      process.execPath,
+      [CLI, "patch", "--dry-run", "--pkg-root", fakePkg, "pid-ns-unsupported"],
+      { encoding: "utf8" }
+    );
+    assert.match(pDry, /pid-ns-unsupported \(dry-run\)/);
   } finally {
     fs.rmSync(fakePkg, { recursive: true, force: true });
   }
