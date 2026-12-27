@@ -24,7 +24,7 @@ Zero-dependency toolkit for hosting **OpenClaw** reliably on Android/Termux unde
 ```bash
 # 0. Clone
 pkg install -y git nodejs
-git clone https://github.com/<owner>/openclaw-termux-integration.git
+git clone https://github.com/woodmanlegion/openclaw-termux-integration.git
 cd openclaw-termux-integration
 
 # 1. Prep — Termux baseline packages (includes vim, tmux, jq, rsync, curl), runit/sv helpers, boot hooks
@@ -63,7 +63,9 @@ Reboot the phone and verify both SSH and `http://127.0.0.1:18789/readyz` (`HTTP 
 | `openclaw gateway status\|start\|stop\|install` says `Gateway service install not supported on android` | OpenClaw only bundles `systemd`/`launchd`/`schtasks`. Manage the supervised Gateway with **`openclaw termux start\|stop\|restart\|enable\|disable\|status\|logs`**. `stop` matches `systemd` (stays stopped until `start` or reboot); `disable` writes the `runit` `down` file to stay off across reboot. Foreground `openclaw gateway` remains available for live logging/debugging. |
 | `openclaw doctor --fix` warns about SQLite snapshot `FICLONE: Permission denied \| EACCES` | Android SELinux/filesystem limitation; use `openclaw termux backup` (`VACUUM INTO` + `PRAGMA integrity_check`) instead. |
 | `openclaw plugins registry --refresh` refuses while running | Offline-only command — run `openclaw termux stop`, refresh, then `openclaw termux start`. |
-| `harden --check` mentions `root/other-owned protected by 0700 parent` | Inbound MMS attachments extracted via `su` are root-owned; they sit inside `0700` dirs and staged copies in `~/.openclaw/media/inbound-termux-sms/` are `0600` Termux-UID-owned. |
+| `harden --check` mentions `root/other-owned protected by 0700 parent` | Older MMS attachments extracted via `cp` under `su` are root-owned; newer `termux-sms` reads by numeric part id so new files are `0600` Termux-UID-owned. |
+
+> **Security note on SMS/MMS:** Sender identity is checked strictly against `allowFrom` / `secondaryFrom`, **but SMS caller ID can be spoofed at the carrier level**. Treat incoming SMS/MMS text and attachments as untrusted input, and keep sensitive actions gated appropriately.
 
 ## Optional Native SIM SMS/MMS
 

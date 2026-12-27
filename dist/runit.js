@@ -256,7 +256,7 @@ export function buildOpenClawRunScript(p) {
           "export OPENCLAW_CONFIG_PATH=" + shQuote(p.configPath),
         ];
   const profileArg = p.profile ? " --profile " + shQuote(p.profile) : "";
-  const installerBin = path.join(p.userBin, "openclaw-termux-install");
+  const installerBin = p.installerBin || path.join(p.userBin, "openclaw-termux-install");
   return [
     "#!" + p.prefix + "/bin/sh",
     "# openclaw-termux: pkg=" + p.pkgRoot + " state=" + p.stateDir,
@@ -277,9 +277,13 @@ export function buildOpenClawRunScript(p) {
     "fi",
     "exec 2>&1",
     "# Fast (<100ms) self-heal if a raw npm install overwrote dist/ patches",
-    'if [ -x "' + installerBin + '" ] && ! node -e \'const fs=require("node:fs"),p=require("node:path");const r=process.argv[1];const v=JSON.parse(fs.readFileSync(p.join(r,"package.json"),"utf8")).version;const c=JSON.parse(fs.readFileSync(p.join(r,".openclaw-termux-patches.json"),"utf8"));const m=fs.statSync(p.join(r,"package.json")).mtimeMs;if(c.openclawVersion!==v||m>(c.appliedAtMs||0)+1000)process.exit(1)\' "' + p.pkgRoot + '" 2>/dev/null; then',
-    '  echo "[openclaw-termux] patch receipt stale/missing; running openclaw-termux-install patch..."',
-    '  "' + installerBin + '" patch --pkg-root "' + p.pkgRoot + '" || echo "[openclaw-termux] WARN: auto-patch failed; continuing startup"',
+    'if ! node -e \'const fs=require("node:fs"),p=require("node:path");const r=process.argv[1];const v=JSON.parse(fs.readFileSync(p.join(r,"package.json"),"utf8")).version;const c=JSON.parse(fs.readFileSync(p.join(r,".openclaw-termux-patches.json"),"utf8"));const m=fs.statSync(p.join(r,"package.json")).mtimeMs;if(c.openclawVersion!==v||m>(c.appliedAtMs||0)+1000)process.exit(1)\' "' + p.pkgRoot + '" 2>/dev/null; then',
+    '  if [ -x "' + installerBin + '" ]; then',
+    '    echo "[openclaw-termux] patch receipt stale/missing; running openclaw-termux-install patch..."',
+    '    "' + installerBin + '" patch --pkg-root "' + p.pkgRoot + '" || echo "[openclaw-termux] WARN: auto-patch failed; continuing startup"',
+    '  else',
+    '    echo "[openclaw-termux] WARN: patch receipt stale/missing and openclaw-termux-install not found at ' + installerBin + '"',
+    '  fi',
     "fi",
     'exec node "' + p.pkgRoot + '/openclaw.mjs"' + profileArg + " gateway run",
     "",

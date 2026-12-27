@@ -126,15 +126,29 @@ ensure_env() {
   fi
 }
 
+shq() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+restore_hint() {
+  [[ -n "$LAST_BACKUP" ]] || return 0
+  local env_prefix=""
+  [[ -n "$OC_PROFILE" ]] && env_prefix="${env_prefix}OPENCLAW_TERMUX_PROFILE=$(shq "$OC_PROFILE") "
+  env_prefix="${env_prefix}OPENCLAW_TERMUX_STATE_DIR=$(shq "$OC_STATE_DIR") "
+  env_prefix="${env_prefix}OPENCLAW_TERMUX_CONFIG_PATH=$(shq "$OC_CONFIG") "
+  env_prefix="${env_prefix}OPENCLAW_TERMUX_SERVICE=$(shq "$OC_SERVICE") "
+  log "Restore with: ${env_prefix}$(shq "$SELF_PATH") restore $(shq "$LAST_BACKUP")"
+}
+
 run_patch_and_probe() {
   if [[ ! -x "$INSTALL_TOOL" ]]; then
     log "ERROR: installer/patcher not found at $INSTALL_TOOL"
-    exit 1
+    return 1
   fi
   log "Delegating patch step to $INSTALL_TOOL..."
-  "$INSTALL_TOOL" patch --pkg-root "$OPENCLAW_PKG" --prefix "$PREFIX"
+  "$INSTALL_TOOL" patch --pkg-root "$OPENCLAW_PKG" --prefix "$PREFIX" || return 1
   log "Running behavioural probes..."
-  "$INSTALL_TOOL" probe --pkg-root "$OPENCLAW_PKG" --prefix "$PREFIX"
+  "$INSTALL_TOOL" probe --pkg-root "$OPENCLAW_PKG" --prefix "$PREFIX" || return 1
 }
 
 UPGRADE_LOCK=""
@@ -280,6 +294,15 @@ restore_backup() {
     exit 1
   fi
 
+  local rec_state=""
+  if grep -q '^\./BACKUP-INFO$' <<< "$listing"; then
+    rec_state=$(tar -xOzf "$file" ./BACKUP-INFO 2>/dev/null | sed -n 's/^State folder: //p' | head -n 1 || true)
+    if [[ -n "$rec_state" && "$rec_state" != "$OC_STATE_DIR" ]]; then
+      log "ERROR: backup state folder ($rec_state) does not match target ($OC_STATE_DIR). Pass matching OPENCLAW_TERMUX_PROFILE / OPENCLAW_TERMUX_STATE_DIR."
+      exit 1
+    fi
+  fi
+
   acquire_upgrade_lock
   umask 077
   RESTORE_STAGE="$TMPDIR/oc-restore-$$"
@@ -415,6 +438,11 @@ case "$cmd" in
       done
     fi
 
+    if [[ ! -x "$INSTALL_TOOL" ]]; then
+      log "ERROR: installer/patcher not found at $INSTALL_TOOL — aborting BEFORE stopping $OC_SERVICE."
+      exit 1
+    fi
+
     acquire_upgrade_lock
     log "Starting upgrade: $cur_ver -> $resolved_ver"
     stop_service_bounded
@@ -425,7 +453,11 @@ case "$cmd" in
 
     npm_install_openclaw "$resolved_ver"
     installed_ver=$(node -e 'console.log(require(process.argv[1]+"/package.json").version)' "$OPENCLAW_PKG")
-    run_patch_and_probe
+    if ! run_patch_and_probe; then
+      log "ERROR: patch or probe failed. Leaving $OC_SERVICE stopped."
+      restore_hint
+      exit 1
+    fi
 
     ensure_env
     log "Updating installed plugins offline..."
@@ -434,7 +466,7 @@ case "$cmd" in
     log "Running offline openclaw doctor --fix --non-interactive..."
     if ! oc doctor --fix --non-interactive; then
       log "ERROR: doctor --fix failed. Leaving $OC_SERVICE stopped."
-      [[ -n "$LAST_BACKUP" ]] && log "Restore with: $SELF_PATH restore $LAST_BACKUP"
+      restore_hint
       exit 1
     fi
 

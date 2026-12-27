@@ -56,6 +56,35 @@ export function createInboundQueue({
 
   let activeDrain = null;
   let rerunRequested = false;
+  let retryTimer = null;
+
+  function clearRetryTimer() {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function scheduleNextRetry() {
+    clearRetryTimer();
+    const now = nowFn();
+    let earliest = Infinity;
+    for (const f of listPendingFiles()) {
+      try {
+        const rec = JSON.parse(fs.readFileSync(f.full, "utf8"));
+        const due = Number(rec?.nextRetryAt || 0);
+        if (due > now && due < earliest) earliest = due;
+      } catch {}
+    }
+    if (Number.isFinite(earliest)) {
+      const waitMs = Math.max(10, Math.min(earliest - now, 2_147_483_647));
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        drain().catch((err) => onError(`inbound-queue scheduled drain error: ${err?.message ?? String(err)}`));
+      }, waitMs);
+      if (typeof retryTimer.unref === "function") retryTimer.unref();
+    }
+  }
 
   function enqueue(kind, message) {
     if (!isValidInboundEvent(kind, message)) {
@@ -176,6 +205,7 @@ export function createInboundQueue({
         totals.deferred += pass.deferred;
         totals.quarantined += pass.quarantined;
       } while (rerunRequested);
+      scheduleNextRetry();
       return totals;
     })().finally(() => {
       activeDrain = null;
@@ -183,5 +213,5 @@ export function createInboundQueue({
     return activeDrain;
   }
 
-  return { enqueue, drain, listPendingFiles, queueDir };
+  return { enqueue, drain, listPendingFiles, clearRetryTimer, queueDir };
 }

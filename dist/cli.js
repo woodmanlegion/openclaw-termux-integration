@@ -622,7 +622,14 @@ export function registerTermuxCli({ program }) {
 
       if (!process.env.TMUX && !opts.allowUnhosted) {
         const durableBin = stageDurableUpgrader(p);
-        const quoted = [durableBin, ...args].map((s) => "'" + String(s).replace(/'/g, "'\\''") + "'").join(" ");
+        const sq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+        const envParts = [];
+        if (p.profile) envParts.push("OPENCLAW_TERMUX_PROFILE=" + sq(p.profile));
+        envParts.push("OPENCLAW_TERMUX_STATE_DIR=" + sq(p.stateDir));
+        envParts.push("OPENCLAW_TERMUX_CONFIG_PATH=" + sq(p.configPath));
+        envParts.push("OPENCLAW_TERMUX_SERVICE=" + sq(p.serviceName));
+        if (p.installerBin) envParts.push("OPENCLAW_TERMUX_INSTALL_BIN=" + sq(p.installerBin));
+        const quoted = [...envParts, durableBin, ...args].map((s, idx) => (idx < envParts.length ? s : sq(s))).join(" ");
         throw new Error(
           "Refusing unhosted detached update outside tmux (exec SIGTERM teardown kills --wait-pid handoffs). " +
             "Run inside tmux session 'openclaw-update', e.g.:\n  tmux new-session -A -s openclaw-update " +

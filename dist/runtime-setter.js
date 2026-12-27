@@ -784,5 +784,15 @@ export function setSmsRuntime(runtime) {
     queue.drain().catch((err) =>
       process.stderr.write("[termux-plugin] startup inbound queue drain error: " + (err?.message ?? String(err)) + "\n")
     );
+    // Replay any handler-side outage backlog once the Gateway starts up (best-effort, non-blocking).
+    try {
+      const handlerPath = path.join(os.homedir(), ".local", "libexec", "openclaw-termux", "handler", "termux-sms-channel-handler");
+      if (fs.existsSync(handlerPath)) {
+        const timer = setTimeout(() => {
+          execFile(handlerPath, ["--replay"], { timeout: 25_000 }, () => {});
+        }, 2_000);
+        if (typeof timer.unref === "function") timer.unref();
+      }
+    } catch {}
   }
 }

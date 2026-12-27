@@ -41,6 +41,21 @@ resolve_secret() {
   if [ -z "$SECRET" ] && [ -f "$OPENCLAW_CONFIG" ]; then
     SECRET=$(jq -r '.channels["termux-sms-channel"].inboundSecret // empty' "$OPENCLAW_CONFIG" 2>/dev/null) || SECRET=""
   fi
+  # Resolve ${ENV_VAR} reference safely via printenv (no eval).
+  case "$SECRET" in
+    '${'*'}')
+      _var="${SECRET#\$\{}"
+      _var="${_var%\}}"
+      case "$_var" in
+        [A-Za-z_]* )
+          case "$_var" in
+            *[!A-Za-z0-9_]* ) ;;
+            * ) SECRET="$(printenv "$_var" 2>/dev/null || printf '')" ;;
+          esac
+          ;;
+      esac
+      ;;
+  esac
   case $SECRET in *'"'*|*'\'*)
     echo "termux-sms-channel-handler: the inbound secret must not contain quotes or backslashes" >&2
     return 1 ;;
@@ -53,16 +68,23 @@ elapsed_sec() {
   printf '%s' $((now - START_EPOCH))
 }
 
+# Sets LAST_HTTP_CODE; returns 0 on 2xx, 1 on retryable outage, 2 on permanent 4xx rejection.
 post_payload() {
   _payload="$1"
   _max_tries="$2"
   _t=0
+  LAST_HTTP_CODE=000
   while :; do
-    printf 'header = "x-termux-sms-secret: %s"\n' "$SECRET" | curl -sf -K - -X POST "$TARGET_URL" \
+    _code=$(printf 'header = "x-termux-sms-secret: %s"\n' "$SECRET" | curl -s -K - -X POST "$TARGET_URL" \
       -H "Content-Type: application/json" \
       --data-binary "$_payload" \
       --max-time 3 \
-      -o /dev/null && return 0
+      -o /dev/null -w '%{http_code}' 2>/dev/null || printf '000')
+    LAST_HTTP_CODE="${_code:-000}"
+    case "$LAST_HTTP_CODE" in
+      2[0-9][0-9]) return 0 ;;
+      400|404|413|415|422) return 2 ;;
+    esac
     _t=$((_t + 1))
     [ "$_t" -ge "$_max_tries" ] && return 1
     [ "$(elapsed_sec)" -ge "$MAX_RUNTIME_SEC" ] && return 1
@@ -97,24 +119,60 @@ spool_payload() {
   mv "$_tmp" "$_dst"
 }
 
+quarantine_file() {
+  _file="$1"
+  _code="$2"
+  _dead="${_file%.json}.dead.json"
+  mv "$_file" "$_dead" 2>/dev/null || return 0
+  chmod 600 "$_dead" 2>/dev/null || true
+  echo "termux-sms-channel-handler: quarantined $(basename "$_file") (HTTP $_code)" >&2
+}
+
+# Lists queued *.json files sorted numerically by message id (e.g. 9, 10, 100).
+list_sorted_queue() {
+  for _f in "$QUEUE_DIR"/*.json; do
+    [ -f "$_f" ] || continue
+    case "$_f" in *.tmp.*|*.dead.json) continue ;; esac
+    _b="$(basename "$_f" .json)"
+    _num="$(printf '%s' "$_b" | sed -n 's/^[a-z]*-\([0-9][0-9]*\)$/\1/p')"
+    if [ -n "$_num" ]; then
+      printf '0\t%012d\t%s\n' "$_num" "$_f"
+    else
+      printf '1\t%s\t%s\n' "$_b" "$_f"
+    fi
+  done | LC_ALL=C sort -k1,1n -k2,2 | cut -f3-
+}
+
 replay_queue() {
   [ -d "$QUEUE_DIR" ] || return 0
   _count=0
   _failed=0
-  for _f in "$QUEUE_DIR"/*.json; do
+  _list="$(list_sorted_queue)"
+  [ -n "$_list" ] || return 0
+  _old_ifs=$IFS
+  IFS='
+'
+  for _f in $_list; do
+    IFS=$_old_ifs
     [ -f "$_f" ] || continue
-    case "$_f" in *.tmp.*) continue ;; esac
     [ "$(elapsed_sec)" -ge "$MAX_RUNTIME_SEC" ] && break
     [ "$_count" -ge "$MAX_REPLAY_BATCH" ] && break
     _p="$(cat "$_f")"
-    if post_payload "$_p" 1; then
+    post_payload "$_p" 1
+    _rc=$?
+    if [ "$_rc" -eq 0 ]; then
       rm -f "$_f"
+    elif [ "$_rc" -eq 2 ]; then
+      quarantine_file "$_f" "$LAST_HTTP_CODE"
     else
       _failed=$((_failed + 1))
       break
     fi
     _count=$((_count + 1))
+    IFS='
+'
   done
+  IFS=$_old_ifs
   return "$_failed"
 }
 
@@ -150,10 +208,24 @@ if ! resolve_secret; then
   exit 1
 fi
 
+# Always drain any queued backlog BEFORE delivering the new message (preserves order).
+if ! replay_queue; then
+  spool_payload "$KEY" "$PAYLOAD" || {
+    echo "termux-sms-channel-handler: webhook unreachable AND failed to spool $KEY" >&2
+    exit 1
+  }
+  echo "termux-sms-channel-handler: backlog replay failed; spooled $KEY to preserve order" >&2
+  exit 1
+fi
+
 # Deliver inline within a short window (<7s) so termux-sms-poll's timeout 30 never kills us.
-if post_payload "$PAYLOAD" 2; then
-  replay_queue || true
+post_payload "$PAYLOAD" 2
+_prc=$?
+if [ "$_prc" -eq 0 ]; then
   exit 0
+elif [ "$_prc" -eq 2 ]; then
+  echo "termux-sms-channel-handler: webhook rejected $KEY (HTTP $LAST_HTTP_CODE)" >&2
+  exit 1
 fi
 
 spool_payload "$KEY" "$PAYLOAD" || {
