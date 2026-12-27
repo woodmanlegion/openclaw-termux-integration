@@ -1,55 +1,164 @@
 #!/data/data/com.termux/files/usr/bin/sh
 # termux-sms-channel-handler — forwards new SMS/MMS from termux-sms-poll
 # to the OpenClaw Gateway /termux-sms-channel/inbound webhook (local or remote).
-# POSIX sh + jq + curl only (no python).
+#
+# Strict POSIX sh + jq + curl only (no python, no bashisms).
+# Spools failed deliveries to a 0700/0600 per-consumer queue outside tmp/ so
+# termux-sms-poll's timeout 30 never kills retries and Gateway downtime never
+# drops messages. Replay spooled entries anytime with:
+#   termux-sms-channel-handler --replay
 
 set -u
+umask 077
 
 for tool in jq curl; do
   command -v "$tool" >/dev/null 2>&1 || { echo "termux-sms-channel-handler: $tool is required (pkg install $tool)" >&2; exit 1; }
 done
 
-KIND="${1:?usage: termux-sms-channel-handler <sms|mms> (message JSON on stdin)}"
-MESSAGE_JSON="$(cat)"
 OPENCLAW_CONFIG="${OPENCLAW_CONFIG:-${OPENCLAW_CONFIG_PATH:-${OPENCLAW_STATE_DIR:-$HOME/.openclaw}/openclaw.json}}"
+QUEUE_DIR="${TERMUX_SMS_HANDLER_QUEUE_DIR:-$HOME/.local/state/openclaw-termux/sms-handler-queue}"
+MAX_REPLAY_BATCH="${TERMUX_SMS_HANDLER_REPLAY_BATCH:-10}"
+MAX_RUNTIME_SEC="${TERMUX_SMS_HANDLER_MAX_RUNTIME_SEC:-20}"
+START_EPOCH="$(date +%s)"
 
-if [ -n "${TERMUX_SMS_INBOUND_URL:-}" ]; then
-  TARGET_URL="$TERMUX_SMS_INBOUND_URL"
-else
-  PORT=$(jq -r ".gateway.port // 18789" "$OPENCLAW_CONFIG" 2>/dev/null) || PORT=18789
-  case $PORT in ""|*[!0-9]*) PORT=18789 ;; esac
-  TARGET_URL="http://127.0.0.1:${PORT}/termux-sms-channel/inbound"
+ensure_queue_dir() {
+  mkdir -p "$QUEUE_DIR"
+  chmod 700 "$QUEUE_DIR" 2>/dev/null || true
+}
+
+resolve_target_url() {
+  if [ -n "${TERMUX_SMS_INBOUND_URL:-}" ]; then
+    TARGET_URL="$TERMUX_SMS_INBOUND_URL"
+  else
+    PORT=$(jq -r ".gateway.port // 18789" "$OPENCLAW_CONFIG" 2>/dev/null) || PORT=18789
+    case $PORT in ""|*[!0-9]*) PORT=18789 ;; esac
+    TARGET_URL="http://127.0.0.1:${PORT}/termux-sms-channel/inbound"
+  fi
+}
+
+resolve_secret() {
+  SECRET="${TERMUX_SMS_INBOUND_SECRET:-}"
+  if [ -z "$SECRET" ] && [ -f "$OPENCLAW_CONFIG" ]; then
+    SECRET=$(jq -r '.channels["termux-sms-channel"].inboundSecret // empty' "$OPENCLAW_CONFIG" 2>/dev/null) || SECRET=""
+  fi
+  case $SECRET in *'"'*|*'\'*)
+    echo "termux-sms-channel-handler: the inbound secret must not contain quotes or backslashes" >&2
+    return 1 ;;
+  esac
+  [ -n "$SECRET" ]
+}
+
+elapsed_sec() {
+  now="$(date +%s)"
+  printf '%s' $((now - START_EPOCH))
+}
+
+post_payload() {
+  _payload="$1"
+  _max_tries="$2"
+  _t=0
+  while :; do
+    printf 'header = "x-termux-sms-secret: %s"\n' "$SECRET" | curl -sf -K - -X POST "$TARGET_URL" \
+      -H "Content-Type: application/json" \
+      --data-binary "$_payload" \
+      --max-time 3 \
+      -o /dev/null && return 0
+    _t=$((_t + 1))
+    [ "$_t" -ge "$_max_tries" ] && return 1
+    [ "$(elapsed_sec)" -ge "$MAX_RUNTIME_SEC" ] && return 1
+    sleep 1
+  done
+}
+
+build_queue_key() {
+  _kind="$1"
+  _msg="$2"
+  _raw_id="$(printf '%s' "$_msg" | jq -r 'if .id == null then "" else (.id | tostring) end' 2>/dev/null || printf '')"
+  case "$_raw_id" in
+    ""|*[!A-Za-z0-9._-]*)
+      _ts="$(date +%s)"
+      printf '%s-ts-%s-%s' "$_kind" "$_ts" "$$"
+      ;;
+    *)
+      printf '%s-%s' "$_kind" "$_raw_id"
+      ;;
+  esac
+}
+
+spool_payload() {
+  _key="$1"
+  _payload="$2"
+  ensure_queue_dir
+  _dst="${QUEUE_DIR}/${_key}.json"
+  [ -f "$_dst" ] && return 0
+  _tmp="${_dst}.tmp.$$"
+  printf '%s\n' "$_payload" > "$_tmp" || { rm -f "$_tmp"; return 1; }
+  chmod 600 "$_tmp" 2>/dev/null || true
+  mv "$_tmp" "$_dst"
+}
+
+replay_queue() {
+  [ -d "$QUEUE_DIR" ] || return 0
+  _count=0
+  _failed=0
+  for _f in "$QUEUE_DIR"/*.json; do
+    [ -f "$_f" ] || continue
+    case "$_f" in *.tmp.*) continue ;; esac
+    [ "$(elapsed_sec)" -ge "$MAX_RUNTIME_SEC" ] && break
+    [ "$_count" -ge "$MAX_REPLAY_BATCH" ] && break
+    _p="$(cat "$_f")"
+    if post_payload "$_p" 1; then
+      rm -f "$_f"
+    else
+      _failed=$((_failed + 1))
+      break
+    fi
+    _count=$((_count + 1))
+  done
+  return "$_failed"
+}
+
+MODE="${1:-}"
+if [ "$MODE" = "--replay" ]; then
+  resolve_target_url
+  if ! resolve_secret; then
+    echo "termux-sms-channel-handler: no inbound secret for replay" >&2
+    exit 1
+  fi
+  replay_queue
+  exit $?
 fi
 
-SECRET="${TERMUX_SMS_INBOUND_SECRET:-}"
-if [ -z "$SECRET" ] && [ -f "$OPENCLAW_CONFIG" ]; then
-  SECRET=$(jq -r '.channels["termux-sms-channel"].inboundSecret // empty' "$OPENCLAW_CONFIG" 2>/dev/null) || SECRET=""
-fi
-
-if [ -z "$SECRET" ]; then
-  echo "termux-sms-channel-handler: no inbound secret (run 'openclaw termux sms setup', or set TERMUX_SMS_INBOUND_SECRET); the Gateway refuses messages without it" >&2
-  exit 1
-fi
-case $SECRET in *'"'*|*'\'*)
-  echo "termux-sms-channel-handler: the inbound secret must not contain quotes or backslashes" >&2
-  exit 1 ;;
+KIND="${1:?usage: termux-sms-channel-handler <sms|mms|--replay> (message JSON on stdin)}"
+case "$KIND" in
+  sms|mms) ;;
+  *) echo "termux-sms-channel-handler: invalid kind '$KIND' (expected sms or mms)" >&2; exit 1 ;;
 esac
 
-PAYLOAD=$(printf "%s" "$MESSAGE_JSON" | jq -c --arg kind "$KIND" "{kind: \$kind, message: .}" 2>/dev/null) || {
-  echo "termux-sms-channel-handler: message on stdin is not valid JSON" >&2
+MESSAGE_JSON="$(cat)"
+PAYLOAD=$(printf "%s" "$MESSAGE_JSON" | jq -c --arg kind "$KIND" 'if type != "object" then error("expected object") else {kind: $kind, message: .} end' 2>/dev/null) || {
+  echo "termux-sms-channel-handler: message on stdin is not a valid JSON object" >&2
   exit 1
 }
 
-tries=0
-while :; do
-  printf 'header = "x-termux-sms-secret: %s"\n' "$SECRET" | curl -sf -K - -X POST "$TARGET_URL" \
-    -H "Content-Type: application/json" \
-    --data-binary "$PAYLOAD" \
-    --max-time 5 \
-    -o /dev/null && exit 0
-  tries=$((tries + 1))
-  [ "$tries" -ge 5 ] && break
-  sleep 4
-done
-echo "termux-sms-channel-handler: webhook $TARGET_URL not accepting after $tries tries" >&2
+KEY="$(build_queue_key "$KIND" "$MESSAGE_JSON")"
+resolve_target_url
+
+if ! resolve_secret; then
+  spool_payload "$KEY" "$PAYLOAD" || true
+  echo "termux-sms-channel-handler: no inbound secret (spooled $KEY); run 'openclaw termux sms setup' or set TERMUX_SMS_INBOUND_SECRET" >&2
+  exit 1
+fi
+
+# Deliver inline within a short window (<7s) so termux-sms-poll's timeout 30 never kills us.
+if post_payload "$PAYLOAD" 2; then
+  replay_queue || true
+  exit 0
+fi
+
+spool_payload "$KEY" "$PAYLOAD" || {
+  echo "termux-sms-channel-handler: webhook unreachable AND failed to spool $KEY" >&2
+  exit 1
+}
+echo "termux-sms-channel-handler: webhook $TARGET_URL unreachable; spooled $KEY for replay" >&2
 exit 1

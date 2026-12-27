@@ -3,6 +3,7 @@ import { dispatchInboundDirectDm } from "openclaw/plugin-sdk/channel-inbound";
 import { registerPluginHttpRoute } from "openclaw/plugin-sdk/webhook-ingress";
 import { sendSms, hasLocalTsmsSend, resolveChannelTransport } from "./outbound.js";
 import { resolveProfileWorkspace } from "./runit.js";
+import { createInboundQueue, isValidInboundEvent } from "./inbound-queue.js";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
@@ -33,6 +34,32 @@ let routesRegistered = false;
 let lastPeer = null;
 let pendingSlashNotes = [];
 const sseClients = new Set();
+let inboundQueue = null;
+let latestRuntime = null;
+
+function resolveInboundQueueDir() {
+  const stateDir =
+    process.env.OPENCLAW_TERMUX_STATE_DIR ||
+    process.env.OPENCLAW_STATE_DIR ||
+    path.join(os.homedir(), ".openclaw");
+  return path.join(stateDir, "termux-sms-pending");
+}
+
+function getInboundQueue(runtime) {
+  latestRuntime = runtime;
+  if (!inboundQueue) {
+    inboundQueue = createInboundQueue({
+      queueDir: resolveInboundQueueDir(),
+      processItem: async (kind, message) => {
+        const rt = latestRuntime ?? runtime;
+        if (kind === "sms") await processSmsMessage(message, rt);
+        else if (kind === "mms") await processMmsMessage(message, rt);
+      },
+      onError: (msg) => process.stderr.write("[termux-plugin] " + msg + "\n"),
+    });
+  }
+  return inboundQueue;
+}
 
 export function getSmsRuntimeOptional() {
   try {
@@ -315,7 +342,7 @@ async function processSmsMessage(msg, runtime) {
     if (warn) sendSms(sender, warn, { smsCfg }).catch(() => {});
   } else if (!isAllowed(sender, smsCfg)) {
     const reject = String(smsCfg.rejectMessage ?? "").trim();
-    if (reject && allowList(smsCfg).length > 0) sendSms(sender, reject, { smsCfg }).catch(() => {});
+    if (reject && allowList(smsCfg).length > 0) sendSms(sender, reject, { smsCfg, allowUnlisted: true }).catch(() => {});
     return;
   }
 
@@ -370,7 +397,7 @@ async function processMmsMessage(mms, runtime) {
     if (warn) sendSms(sender, warn, { smsCfg }).catch(() => {});
   } else if (!isAllowed(sender, smsCfg)) {
     const reject = String(smsCfg.rejectMessage ?? "").trim();
-    if (reject && allowList(smsCfg).length > 0) sendSms(sender, reject, { smsCfg }).catch(() => {});
+    if (reject && allowList(smsCfg).length > 0) sendSms(sender, reject, { smsCfg, allowUnlisted: true }).catch(() => {});
     return;
   }
 
@@ -625,18 +652,27 @@ function registerRoutesOnce(runtime) {
             res.end(JSON.stringify({ error: "bad json: " + err?.message }));
             return;
           }
+          if (!isValidInboundEvent(kind, message)) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "invalid inbound payload: expected kind 'sms'|'mms' and JSON object message" }));
+            return;
+          }
+          const queue = getInboundQueue(runtime);
+          let queued;
+          try {
+            queued = queue.enqueue(kind, message);
+          } catch (err) {
+            process.stderr.write("[termux-plugin] inbound queue persist failed: " + (err?.message ?? String(err)) + "\n");
+            res.writeHead(500, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "failed to persist inbound message" }));
+            return;
+          }
           res.writeHead(202, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ accepted: true }));
+          res.end(JSON.stringify({ accepted: true, duplicate: queued.duplicate }));
           runDetachedFromHttpAdmission(() => {
-            if (kind === "sms") {
-              processSmsMessage(message, runtime).catch((err) =>
-                process.stderr.write("[termux-plugin] SMS processing error: " + err?.message + "\n")
-              );
-            } else if (kind === "mms") {
-              processMmsMessage(message, runtime).catch((err) =>
-                process.stderr.write("[termux-plugin] MMS processing error: " + err?.message + "\n")
-              );
-            }
+            queue.drain().catch((err) =>
+              process.stderr.write("[termux-plugin] inbound queue drain error: " + (err?.message ?? String(err)) + "\n")
+            );
           });
         })
         .catch((err) => {
@@ -743,4 +779,10 @@ export function setSmsRuntime(runtime) {
     );
   }
   registerRoutesOnce(runtime);
+  if (smsCfg?.enabled !== false && smsCfg?.paused !== true) {
+    const queue = getInboundQueue(runtime);
+    queue.drain().catch((err) =>
+      process.stderr.write("[termux-plugin] startup inbound queue drain error: " + (err?.message ?? String(err)) + "\n")
+    );
+  }
 }

@@ -44,7 +44,10 @@ export function assertOutboundRecipientAllowed(to, smsCfg = {}) {
   }
   const allowRaw = [smsCfg.allowFrom, smsCfg.secondaryFrom].filter(Boolean).join(",");
   const allowed = allowRaw.split(",").map((s) => s.trim()).filter(Boolean);
-  if (allowed.length > 0 && !allowed.includes(clean)) {
+  if (allowed.length === 0) {
+    throw new Error("termux-sms-channel: outbound refused — allowFrom and secondaryFrom are both empty");
+  }
+  if (!allowed.includes(clean)) {
     throw new Error(`termux-sms-channel: recipient ${clean} is not in allowFrom/secondaryFrom`);
   }
   return clean;
@@ -91,11 +94,16 @@ function assertNotPaused(smsCfg) {
   }
 }
 
-export async function sendSms(to, text, { tag, smsCfg = {} } = {}) {
+export async function sendSms(to, text, { tag, smsCfg = {}, allowUnlisted = false } = {}) {
   assertNotPaused(smsCfg);
-  const target = String(to || "").trim();
-  if (!/^\+?[0-9]{7,15}$/.test(target)) {
-    throw new Error(`termux-sms-channel: invalid E.164 recipient: ${target}`);
+  let target;
+  if (allowUnlisted) {
+    target = String(to || "").trim();
+    if (!/^\+?[0-9]{7,15}$/.test(target)) {
+      throw new Error(`termux-sms-channel: invalid E.164 recipient: ${target}`);
+    }
+  } else {
+    target = assertOutboundRecipientAllowed(to, smsCfg);
   }
   const t = resolveChannelTransport(smsCfg);
   const args = tag ? ["sms", target, String(text), "--tag", tag] : ["sms", target, String(text)];
