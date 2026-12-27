@@ -28,3 +28,16 @@ Core OpenClaw supervision and hardening are SIM-independent. When you want nativ
    ```
    - `runtime-setter.js` stages inbound MMS images under `~/.openclaw/media/inbound-termux-sms/` (`0700` dir / `0600` file) so OpenClaw's native image loader accepts them without `path-not-allowed`.
    - `harden.js` audits `inboundSecret`, E.164 `allowFrom` / `secondaryFrom`, default-off/strong `eavesdropToken`, scoped `sendRoots`, `~/.config/termux-sms/` + `~/.termux-sms/` modes, durable `handlers.d` symlinks, root-owned `mms-receive` files (without crashing or leaking sender folder names), and live `termux-sms-poll` status.
+
+## Queueing, Replay-on-Resume & Outbound Media/Failure Behavior
+
+- **Paused / offline backlog policy (replay on resume):**
+  - When SMS is paused (`paused: true` or `enabled: false`), `/termux-sms-channel/inbound` returns `503`.
+  - `termux-sms-channel-handler` spools those messages in order to `~/.local/state/openclaw-termux/sms-handler-queue/` (`0700` dir / `0600` files).
+  - Once you re-enable (`openclaw termux sms on && openclaw termux restart`), Gateway startup drains `~/.openclaw/termux-sms-pending/` and runs `termux-sms-channel-handler --replay`, replaying the queued backlog in numeric message-ID order.
+  - To *discard* a paused backlog instead of replaying it, inspect and remove the `*.json` files in `~/.local/state/openclaw-termux/sms-handler-queue/` (and `~/.openclaw/termux-sms-pending/` if any) before resuming.
+- **Outbound reply failures (no silent drop, no duplicate agent runs):**
+  - If `sendSms` or `sendMms` fails after an agent turn finishes, the inbound queue item is **still completed** (so side-effecting agent turns are never re-run).
+  - The failed outbound text or media part is persisted atomically (`0700` dir / `0600` file) under `~/.openclaw/termux-sms-outbound-failed/`, logged to stderr with its path, and emitted as an `outbound_failed` event for `/eavesdrop`.
+- **Standard outbound media replies (`sendMedia` / `mediaUrl` / `mediaUrls`):**
+  - Both standard OpenClaw media replies and `termux_mms_send` route through `sendMms()`, enforcing `allowFrom` / `secondaryFrom` and `sendRoots` containment. Local paths and `file://` URLs are supported; remote `http://`/`https://` URLs are rejected unless downloaded locally inside `sendRoots` first.

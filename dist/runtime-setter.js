@@ -1,7 +1,8 @@
 import { createPluginRuntimeStore } from "openclaw/plugin-sdk/runtime-store";
 import { dispatchInboundDirectDm } from "openclaw/plugin-sdk/channel-inbound";
 import { registerPluginHttpRoute } from "openclaw/plugin-sdk/webhook-ingress";
-import { sendSms, hasLocalTsmsSend, resolveChannelTransport } from "./outbound.js";
+import { sendSms, sendMms, hasLocalTsmsSend, resolveChannelTransport } from "./outbound.js";
+import { deliverOutboundReply, resolveOutboundFailureDir } from "./reply-delivery.js";
 import { resolveProfileWorkspace } from "./runit.js";
 import { createInboundQueue, isValidInboundEvent } from "./inbound-queue.js";
 import os from "node:os";
@@ -71,6 +72,10 @@ export function getSmsRuntimeOptional() {
 
 function getConfig(runtime) {
   return runtime?.config?.current?.() ?? {};
+}
+
+function getPluginConfig(runtime) {
+  return getConfig(runtime)?.plugins?.entries?.["openclaw-termux-integration"]?.config ?? {};
 }
 
 function getChannelConfig(runtime) {
@@ -311,11 +316,19 @@ async function handleSlashCommand(body, replyTo, runtime) {
         messageId: "reset-" + Date.now(),
         timestamp: Date.now(),
         deliver: async (payload) => {
-          const text = String(payload?.text ?? "").trim();
-          if (text) {
-            logEntry({ type: "outbound", text, timestamp: new Date().toISOString() }, runtime);
-            await sendSms(replyTo, text, { tag: "slash", smsCfg });
-          }
+          await deliverOutboundReply({
+            replyTo,
+            payload,
+            smsCfg,
+            pluginCfg: getPluginConfig(runtime),
+            context: "reset",
+            tag: "slash",
+            sendSmsFn: sendSms,
+            sendMmsFn: sendMms,
+            logEntry,
+            runtime,
+            failureDir: resolveOutboundFailureDir(),
+          });
         },
         onRecordError: reportRecordError,
         onDispatchError: reportDispatchError,
@@ -372,11 +385,18 @@ async function processSmsMessage(msg, runtime) {
     messageId: String(msg.id ?? Date.now()),
     timestamp: new Date(timestamp).getTime(),
     deliver: async (payload) => {
-      const text = String(payload?.text ?? "").trim();
-      if (text) {
-        logEntry({ type: "outbound", text, timestamp: new Date().toISOString() }, runtime);
-        await sendSms(replyTo, text, { smsCfg });
-      }
+      await deliverOutboundReply({
+        replyTo,
+        payload,
+        smsCfg,
+        pluginCfg: getPluginConfig(runtime),
+        context: "sms",
+        sendSmsFn: sendSms,
+        sendMmsFn: sendMms,
+        logEntry,
+        runtime,
+        failureDir: resolveOutboundFailureDir(),
+      });
     },
     onRecordError: reportRecordError,
     onDispatchError: reportDispatchError,
@@ -512,11 +532,18 @@ function stageInboundMediaForOpenClaw(srcPath) {
     timestamp: new Date(timestamp).getTime(),
     extraContext,
     deliver: async (payload) => {
-      const text = String(payload?.text ?? "").trim();
-      if (text) {
-        logEntry({ type: "outbound", text, timestamp: new Date().toISOString() }, runtime);
-        await sendSms(replyTo, text, { smsCfg });
-      }
+      await deliverOutboundReply({
+        replyTo,
+        payload,
+        smsCfg,
+        pluginCfg: getPluginConfig(runtime),
+        context: "mms",
+        sendSmsFn: sendSms,
+        sendMmsFn: sendMms,
+        logEntry,
+        runtime,
+        failureDir: resolveOutboundFailureDir(),
+      });
     },
     onRecordError: reportRecordError,
     onDispatchError: reportDispatchError,

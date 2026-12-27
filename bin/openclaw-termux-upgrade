@@ -14,7 +14,7 @@ PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 HOME="${HOME:-/data/data/com.termux/files/home}"
 export SVDIR="${SVDIR:-$PREFIX/var/service}"
 export TMPDIR="${TMPDIR:-$PREFIX/tmp}"
-export PATH="$HOME/.local/bin:$PREFIX/bin:$PREFIX/bin/applets:/system/bin"
+export PATH="$HOME/.local/bin:$PREFIX/bin:$PREFIX/bin/applets:/system/bin${PATH:+:$PATH}"
 
 OPENCLAW_PKG="${OPENCLAW_PKG:-$PREFIX/lib/node_modules/openclaw}"
 if [[ -z "${OPENCLAW_NPM_PREFIX:-}" && "$OPENCLAW_PKG" == */lib/node_modules/openclaw ]]; then
@@ -315,20 +315,40 @@ restore_backup() {
   if ! node - "$src" << 'CHK_EOF'
 const fs = require("node:fs");
 const { DatabaseSync } = require("node:sqlite");
+let failed = false;
 for (const rel of ["state/openclaw.sqlite", "agents/main/agent/openclaw-agent.sqlite"]) {
   const p = process.argv[2] + "/" + rel;
   if (!fs.existsSync(p)) continue;
-  const db = new DatabaseSync(p, { readOnly: true });
-  const result = db.prepare("PRAGMA integrity_check").get()?.integrity_check;
-  db.close();
-  if (result !== "ok") {
-    console.error("integrity check failed for " + rel + ": " + result);
-    process.exit(1);
+  let db = null;
+  try {
+    db = new DatabaseSync(p, { readOnly: true });
+    const row = db.prepare("PRAGMA integrity_check").get();
+    const result = row?.integrity_check;
+    if (result !== "ok") {
+      console.error(`damaged SQLite database in backup: ${rel} (integrity_check: ${result})`);
+      failed = true;
+    }
+  } catch (err) {
+    const reason = String(err?.message || err || "unreadable database").split("\n")[0];
+    console.error(`damaged SQLite database in backup: ${rel} (${reason})`);
+    failed = true;
+  } finally {
+    if (db) {
+      try { db.close(); } catch {}
+    }
   }
 }
+if (failed) process.exit(1);
 CHK_EOF
   then
-    log "ERROR: backup SQLite integrity check failed. Nothing was changed."
+    log "ERROR: backup contains a damaged SQLite database (see file above). Nothing in $OC_STATE_DIR was changed."
+    if [[ -d "$OC_STATE_DIR/backups" ]]; then
+      latest_replaced=$(ls -1dt "$OC_STATE_DIR/backups"/replaced-* 2>/dev/null | head -n 1 || true)
+      if [[ -n "$latest_replaced" ]]; then
+        log "Existing pre-restore backup kept untouched at: $latest_replaced"
+      fi
+    fi
+    log "Try an older pre-upgrade backup in $OC_STATE_DIR/backups/pre-upgrade/."
     exit 1
   fi
 

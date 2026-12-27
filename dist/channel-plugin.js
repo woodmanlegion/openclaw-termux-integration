@@ -1,6 +1,7 @@
 import { createChatChannelPlugin, createChannelPluginBase } from "openclaw/plugin-sdk/channel-core";
 import { createTopLevelChannelConfigBase } from "openclaw/plugin-sdk/channel-config-helpers";
-import { sendSms, hasLocalTsmsSend, resolveChannelTransport } from "./outbound.js";
+import { sendSms, sendMms, hasLocalTsmsSend, resolveChannelTransport } from "./outbound.js";
+import { resolveLocalMediaPath } from "./reply-delivery.js";
 import { getSmsRuntimeOptional } from "./runtime-setter.js";
 
 const smsConfig = createTopLevelChannelConfigBase({
@@ -41,7 +42,7 @@ const smsBase = createChannelPluginBase({
       "- SMS/MMS channel: plain text replies only. Avoid markdown (*, **, #, backticks, tables).",
       "- Keep SMS replies concise (160-char carrier segment boundary).",
       "- Inbound MMS lists saved media file paths and MIME types.",
-      "- To send an outbound MMS attachment (image, audio, video): call the termux_mms_send tool with to and filePath.",
+      "- To send an outbound MMS attachment (image, audio, video): use standard media replies (sendMedia/mediaUrl) or call the termux_mms_send tool with to and filePath.",
       "- To send a proactive plain-text SMS: use the message tool with channel='termux-sms-channel'.",
       "- Plain-text replies in an active SMS conversation are delivered automatically.",
     ],
@@ -99,6 +100,20 @@ export const smsPlugin = createChatChannelPlugin({
         const smsCfg = activeCfg?.channels?.["termux-sms-channel"] ?? {};
         await sendSms(target, String(text ?? ""), { tag: "message-tool", smsCfg });
         return { messageId: "sms-" + Date.now(), chatId: target };
+      },
+      sendMedia: async ({ to, text, mediaUrl, cfg }) => {
+        const target = String(to ?? "").trim();
+        if (!target) throw new Error("termux-sms-channel: no recipient number");
+        const activeCfg = cfg ?? getSmsRuntimeOptional()?.config?.current?.() ?? {};
+        const smsCfg = activeCfg?.channels?.["termux-sms-channel"] ?? {};
+        const pluginCfg = activeCfg?.plugins?.entries?.["openclaw-termux-integration"]?.config ?? {};
+        const localPath = resolveLocalMediaPath(mediaUrl);
+        await sendMms(target, localPath, { tag: "message-tool", smsCfg, pluginCfg });
+        const caption = String(text ?? "").trim();
+        if (caption) {
+          await sendSms(target, caption, { tag: "message-tool", smsCfg });
+        }
+        return { messageId: "mms-" + Date.now(), chatId: target };
       },
     },
     gateway: {
