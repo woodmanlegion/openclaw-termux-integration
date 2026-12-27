@@ -13,13 +13,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Syntax check
+      - name: Shell syntax check
         run: |
-          node --check bin/openclaw-termux-harden
-          node --check lib/harden.js
-          node --check lib/doctor-warnings.js
-          node --check test/harden.test.js
-      - name: Unit tests
+          bash -n bin/openclaw-termux-1-prep
+          bash -n bin/openclaw-termux-upgrade
+          bash -n bin/termux-sms-channel-handler
+          bash -n lib/sv-helpers.sh
+      - name: JS syntax check
+        run: |
+          for f in bin/openclaw-termux bin/openclaw-termux-install bin/openclaw-termux-harden lib/*.js patches/*.js dist/*.js test/*.js; do
+            node --check "$f"
+          done
+      - name: Unit & integration tests
         run: npm test
       - name: Verify npm pack allowlist
         run: npm run pack:check
