@@ -2,6 +2,7 @@ import { createPluginRuntimeStore } from "openclaw/plugin-sdk/runtime-store";
 import { dispatchInboundDirectDm } from "openclaw/plugin-sdk/channel-inbound";
 import { registerPluginHttpRoute } from "openclaw/plugin-sdk/webhook-ingress";
 import { sendSms, sendMms, hasLocalTsmsSend, resolveChannelTransport } from "./outbound.js";
+import { describeDeliveryError } from "./delivery-errors.js";
 import { deliverOutboundReply, resolveOutboundFailureDir } from "./reply-delivery.js";
 import { resolveProfileWorkspace } from "./runit.js";
 import { createInboundQueue, isValidInboundEvent } from "./inbound-queue.js";
@@ -237,9 +238,24 @@ async function handleSlashCommand(body, replyTo, runtime) {
   };
 
   const reply = async (text) => {
+    try {
+      await sendSms(replyTo, text, { tag: "slash", smsCfg });
+    } catch (err) {
+      const reason = describeDeliveryError(err);
+      logEntry(
+        {
+          type: "outbound_failed",
+          kind: "sms",
+          error: reason,
+          text: `[SMS not delivered: ${reason}]`,
+          timestamp: new Date().toISOString(),
+        },
+        runtime
+      );
+      throw err;
+    }
     slashEntry.reply = text;
     logEntry(slashEntry, runtime);
-    await sendSms(replyTo, text, { tag: "slash", smsCfg });
   };
 
   switch (cmdLower) {
