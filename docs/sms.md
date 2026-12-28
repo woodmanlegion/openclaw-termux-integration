@@ -39,5 +39,8 @@ Core OpenClaw supervision and hardening are SIM-independent. When you want nativ
 - **Outbound reply failures (no silent drop, no duplicate agent runs):**
   - If `sendSms` or `sendMms` fails after an agent turn finishes, the inbound queue item is **still completed** (so side-effecting agent turns are never re-run).
   - The failed outbound text or media part is persisted atomically (`0700` dir / `0600` file) under `~/.openclaw/termux-sms-outbound-failed/`, logged to stderr with its path, and emitted as an `outbound_failed` event for `/eavesdrop`.
+  - If that record cannot be saved (for example, the disk is full), stderr says the part is lost, and the remaining parts are still sent.
+  - stderr and `/eavesdrop` show only a short reason such as `ssh timed out`, and remote media links are cut down to their host. The full error is in the private record.
+  - When `sendMedia` sends an attachment but its caption SMS fails, the caption is saved the same way and the attachment is reported as sent, so a retry cannot send it twice.
 - **Standard outbound media replies (`sendMedia` / `mediaUrl` / `mediaUrls`):**
   - Both standard OpenClaw media replies and `termux_mms_send` route through `sendMms()`, enforcing `allowFrom` / `secondaryFrom` and `sendRoots` containment. Local paths and `file://` URLs are supported; remote `http://`/`https://` URLs are rejected unless downloaded locally inside `sendRoots` first.

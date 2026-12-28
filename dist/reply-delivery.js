@@ -7,6 +7,8 @@
  * - Never rethrows outbound delivery failures back into inbound-queue drain() (which would re-run
  *   side-effecting agent turns and risk duplicate replies). Instead, persists each failed part
  *   atomically (0700 dir / 0600 files) in <stateDir>/termux-sms-outbound-failed/.
+ * - If a failed part cannot be saved either, reports that and carries on with the remaining parts.
+ * - Viewer events and stderr get a safe reason only. The raw error stays in the private record.
  */
 
 import fs from "node:fs";
@@ -14,6 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { describeDeliveryError, describeMediaRef, outboundError } from "./delivery-errors.js";
 
 export function resolveOutboundFailureDir(stateDir) {
   const base =
@@ -33,11 +36,16 @@ function ensurePrivateDir(dir) {
 
 function writeJsonAtomic(filePath, obj) {
   const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(3).toString("hex")}`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600 });
   try {
-    fs.chmodSync(tmp, 0o600);
-  } catch {}
-  fs.renameSync(tmp, filePath);
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600 });
+    try {
+      fs.chmodSync(tmp, 0o600);
+    } catch {}
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
 }
 
 export function extractMediaUrls(payload) {
@@ -63,9 +71,12 @@ export function extractMediaUrls(payload) {
 
 export function resolveLocalMediaPath(ref) {
   const s = String(ref ?? "").trim();
-  if (!s) throw new Error("termux-sms-channel: empty media path");
+  if (!s) throw outboundError("termux-sms-channel: empty media path", "empty media path");
   if (/^https?:\/\//i.test(s)) {
-    throw new Error(`termux-sms-channel: remote media URLs are not supported directly (download locally within sendRoots first): ${s}`);
+    throw outboundError(
+      "termux-sms-channel: remote media URLs are not supported directly (download locally within sendRoots first)",
+      "remote media URLs are not supported"
+    );
   }
   if (/^file:\/\//i.test(s)) {
     return fileURLToPath(s);
@@ -74,6 +85,12 @@ export function resolveLocalMediaPath(ref) {
     return path.resolve(s);
   }
   return s;
+}
+
+/** Full error text, for the 0600 failure record only. */
+function rawErrorText(err) {
+  const message = String(err?.message ?? err ?? "unknown error");
+  return err?.privateDetail ? `${message}: ${err.privateDetail}` : message;
 }
 
 export function recordFailedOutboundReply({
@@ -103,10 +120,35 @@ export function recordFailedOutboundReply({
     text: text !== null && text !== undefined ? String(text) : null,
     mediaUrl: mediaUrl !== null && mediaUrl !== undefined ? String(mediaUrl) : null,
     attempts,
-    error: String(error?.message ?? error ?? "unknown error"),
+    error: rawErrorText(error),
   };
   writeJsonAtomic(filePath, record);
   return { id, filePath, record };
+}
+
+/** Save and report one failed part. Never throws, so the remaining parts still get their turn. */
+function handleFailedPart({ part, error, failureDir, logEntry, runtime, onError, nowFn }) {
+  const label = part.kind.toUpperCase();
+  const reason = describeDeliveryError(error);
+  let saved;
+  try {
+    saved = recordFailedOutboundReply({ dir: failureDir, ...part, error, nowFn });
+  } catch (saveErr) {
+    logEntry(
+      { type: "outbound_failed", kind: part.kind, id: null, error: reason, timestamp: new Date(nowFn()).toISOString() },
+      runtime
+    );
+    onError(
+      `outbound ${label} delivery failed (${reason}) and could not be saved in ${failureDir} (${describeDeliveryError(saveErr)}); this part is lost`
+    );
+    return { id: null, filePath: null, record: null };
+  }
+  logEntry(
+    { type: "outbound_failed", kind: part.kind, id: saved.id, error: reason, timestamp: saved.record.failedAt },
+    runtime
+  );
+  onError(`outbound ${label} delivery failed (${reason}); saved for retry/inspection at ${saved.filePath}`);
+  return saved;
 }
 
 export async function deliverOutboundReply({
@@ -127,6 +169,10 @@ export async function deliverOutboundReply({
   const mediaUrls = extractMediaUrls(payload);
   const text = String(payload?.text ?? "").trim();
   const failures = [];
+  const failPart = (part, error) =>
+    failures.push(
+      handleFailedPart({ part: { replyTo, context, ...part }, error, failureDir, logEntry, runtime, onError, nowFn })
+    );
   let sentCount = 0;
 
   if (text) {
@@ -135,52 +181,59 @@ export async function deliverOutboundReply({
       await sendSmsFn(replyTo, text, tag ? { tag, smsCfg } : { smsCfg });
       sentCount++;
     } catch (err) {
-      const saved = recordFailedOutboundReply({
-        dir: failureDir,
-        replyTo,
-        kind: "sms",
-        text,
-        tag,
-        context,
-        error: err,
-        nowFn,
-      });
-      failures.push(saved);
-      logEntry(
-        { type: "outbound_failed", kind: "sms", id: saved.id, error: saved.record.error, timestamp: saved.record.failedAt },
-        runtime
-      );
-      onError(`outbound SMS delivery failed (${saved.record.error}); saved for retry/inspection at ${saved.filePath}`);
+      failPart({ kind: "sms", text, tag }, err);
     }
   }
 
   for (const mediaUrl of mediaUrls) {
-    logEntry({ type: "outbound", kind: "mms", mediaUrl, timestamp: new Date(nowFn()).toISOString() }, runtime);
+    logEntry(
+      { type: "outbound", kind: "mms", mediaUrl: describeMediaRef(mediaUrl), timestamp: new Date(nowFn()).toISOString() },
+      runtime
+    );
     try {
       const localPath = resolveLocalMediaPath(mediaUrl);
       await sendMmsFn(replyTo, localPath, { tag: tag || "mms-reply", smsCfg, pluginCfg });
       sentCount++;
     } catch (err) {
-      const saved = recordFailedOutboundReply({
-        dir: failureDir,
-        replyTo,
-        kind: "mms",
-        mediaUrl,
-        tag: tag || "mms-reply",
-        context,
-        error: err,
-        nowFn,
-      });
-      failures.push(saved);
-      logEntry(
-        { type: "outbound_failed", kind: "mms", id: saved.id, error: saved.record.error, timestamp: saved.record.failedAt },
-        runtime
-      );
-      onError(`outbound MMS delivery failed (${saved.record.error}); saved for retry/inspection at ${saved.filePath}`);
+      failPart({ kind: "mms", mediaUrl, tag: tag || "mms-reply" }, err);
     }
   }
 
   return { sentCount, failedCount: failures.length, failures };
+}
+
+/**
+ * Send an attachment, then its caption as a separate SMS.
+ *
+ * Throws only if the attachment itself fails. Once the carrier has accepted it, a failed caption is
+ * saved like any other failed part instead: rethrowing would invite a retry that sends the
+ * attachment twice.
+ */
+export async function sendMediaWithCaption({
+  to,
+  mediaUrl,
+  caption,
+  smsCfg = {},
+  pluginCfg = {},
+  tag = "message-tool",
+  sendSmsFn,
+  sendMmsFn,
+  failureDir = resolveOutboundFailureDir(),
+  onError = (msg) => process.stderr.write(`[termux-plugin] ${msg}\n`),
+  nowFn = () => Date.now(),
+}) {
+  await sendMmsFn(to, resolveLocalMediaPath(mediaUrl), { tag, smsCfg, pluginCfg });
+  const text = String(caption ?? "").trim();
+  if (!text) return { captionFailure: null };
+  try {
+    await sendSmsFn(to, text, { tag, smsCfg });
+    return { captionFailure: null };
+  } catch (error) {
+    const part = { replyTo: to, kind: "sms", text, tag, context: "media-caption" };
+    return {
+      captionFailure: handleFailedPart({ part, error, failureDir, logEntry: () => {}, onError, nowFn }),
+    };
+  }
 }
 
 export async function retryFailedOutboundReplies({
@@ -208,7 +261,9 @@ export async function retryFailedOutboundReplies({
       rec = JSON.parse(fs.readFileSync(full, "utf8"));
     } catch (err) {
       failed++;
-      onError(`cannot parse failed outbound record ${full}: ${err?.message ?? String(err)}`);
+      // JSON.parse errors quote the file, which holds the message.
+      const reason = err instanceof SyntaxError ? "not valid JSON" : describeDeliveryError(err);
+      onError(`cannot read failed outbound record ${full}: ${reason}`);
       continue;
     }
     retried++;
@@ -219,22 +274,21 @@ export async function retryFailedOutboundReplies({
       } else if (rec.text) {
         await sendSmsFn(rec.replyTo, rec.text, rec.tag ? { tag: rec.tag, smsCfg } : { smsCfg });
       } else {
-        throw new Error("empty failed outbound payload");
+        throw outboundError("empty failed outbound payload", "empty failed outbound payload");
       }
       fs.unlinkSync(full);
       sent++;
     } catch (err) {
       failed++;
-      const msg = String(err?.message ?? err ?? "unknown error");
       try {
         writeJsonAtomic(full, {
           ...rec,
           attempts: Number(rec.attempts || 1) + 1,
           lastAttemptAt: new Date(nowFn()).toISOString(),
-          error: msg,
+          error: rawErrorText(err),
         });
       } catch {}
-      onError(`retry failed for ${full}: ${msg}`);
+      onError(`retry failed for ${full}: ${describeDeliveryError(err)}`);
     }
   }
   return { retried, sent, failed };
