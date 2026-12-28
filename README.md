@@ -88,6 +88,10 @@ npm run pack:check   # Verifies strict runtime-only npm pack allowlist
 - [docs/sms.md](./docs/sms.md) — optional native SIM SMS/MMS setup & re-hardening
 - [docs/ci.yml.example](./docs/ci.yml.example) — GitHub Actions CI template
 
+## What does ⚙CC mean?
+
+If you spotted **⚙CC** at the end of a pull request here: the gear means a machine helped, and CC is [Claude Code](https://claude.com/claude-code), Anthropic's coding agent. It replaces the longer "Generated with Claude Code" footer. It says how the change was made, not whether it was reviewed or tested.
+
 ## License
 
 MIT — see [LICENSE](./LICENSE).

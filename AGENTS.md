@@ -12,5 +12,5 @@ This is a **public, no-secrets** repository.
    npm test
    npm run pack:check
    ```
-5. Zero agent attribution (`Co-Authored-By`, "Generated with", etc.).
+5. Zero agent attribution (`Co-Authored-By`, "Generated with", etc.). One exception: end the description of a pull request made with Claude Code with `⚙CC`, alone on the last line ([what it means](./README.md#what-does-cc-mean)). Never put it in commit messages.
 6. Keep incoming SMS/MMS bodies and attachments framed as untrusted input.
