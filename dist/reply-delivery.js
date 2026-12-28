@@ -8,7 +8,7 @@
  *   side-effecting agent turns and risk duplicate replies). Instead, persists each failed part
  *   atomically (0700 dir / 0600 files) in <stateDir>/termux-sms-outbound-failed/.
  * - If a failed part cannot be saved either, reports that and carries on with the remaining parts.
- * - Viewer events and stderr get a safe reason only. The raw error stays in the private record.
+ * - Viewer events and stderr get a safe reason only. Command stderr stays in the private record.
  */
 
 import fs from "node:fs";
@@ -16,7 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { describeDeliveryError, describeMediaRef, outboundError } from "./delivery-errors.js";
+import { describeDeliveryError, describeMediaRef, outboundError, privateErrorDetail } from "./delivery-errors.js";
 
 export function resolveOutboundFailureDir(stateDir) {
   const base =
@@ -87,10 +87,11 @@ export function resolveLocalMediaPath(ref) {
   return s;
 }
 
-/** Full error text, for the 0600 failure record only. */
+/** Error text with any command stderr, for the 0600 failure record only. */
 function rawErrorText(err) {
   const message = String(err?.message ?? err ?? "unknown error");
-  return err?.privateDetail ? `${message}: ${err.privateDetail}` : message;
+  const detail = privateErrorDetail(err);
+  return detail ? `${message}: ${detail}` : message;
 }
 
 export function recordFailedOutboundReply({
@@ -130,23 +131,19 @@ export function recordFailedOutboundReply({
 function handleFailedPart({ part, error, failureDir, logEntry, runtime, onError, nowFn }) {
   const label = part.kind.toUpperCase();
   const reason = describeDeliveryError(error);
+  // The viewer renders only an event's text.
+  const event = { type: "outbound_failed", kind: part.kind, error: reason, text: `[${label} not delivered: ${reason}]` };
   let saved;
   try {
     saved = recordFailedOutboundReply({ dir: failureDir, ...part, error, nowFn });
   } catch (saveErr) {
-    logEntry(
-      { type: "outbound_failed", kind: part.kind, id: null, error: reason, timestamp: new Date(nowFn()).toISOString() },
-      runtime
-    );
+    logEntry({ ...event, id: null, timestamp: new Date(nowFn()).toISOString() }, runtime);
     onError(
       `outbound ${label} delivery failed (${reason}) and could not be saved in ${failureDir} (${describeDeliveryError(saveErr)}); this part is lost`
     );
     return { id: null, filePath: null, record: null };
   }
-  logEntry(
-    { type: "outbound_failed", kind: part.kind, id: saved.id, error: reason, timestamp: saved.record.failedAt },
-    runtime
-  );
+  logEntry({ ...event, id: saved.id, timestamp: saved.record.failedAt }, runtime);
   onError(`outbound ${label} delivery failed (${reason}); saved for retry/inspection at ${saved.filePath}`);
   return saved;
 }
@@ -176,13 +173,16 @@ export async function deliverOutboundReply({
   let sentCount = 0;
 
   if (text) {
-    logEntry({ type: "outbound", text, timestamp: new Date(nowFn()).toISOString() }, runtime);
+    let sent = false;
     try {
       await sendSmsFn(replyTo, text, tag ? { tag, smsCfg } : { smsCfg });
+      sent = true;
       sentCount++;
     } catch (err) {
       failPart({ kind: "sms", text, tag }, err);
     }
+    // Only show a message in the viewer once it has gone out.
+    if (sent) logEntry({ type: "outbound", text, timestamp: new Date(nowFn()).toISOString() }, runtime);
   }
 
   for (const mediaUrl of mediaUrls) {

@@ -2,12 +2,22 @@
  * delivery-errors.js — Keep message content out of outbound error text.
  *
  * Errors here can reach the /eavesdrop viewer, stderr and OpenClaw's own logs. `publicReason` is
- * the part that is safe to show there. `privateDetail` (command stderr) is only for the 0600
- * failure record.
+ * the part that is safe to show there. Command stderr is kept off the error object, because loggers
+ * serialize error properties, and is only for the 0600 failure record.
  */
 
-export function outboundError(message, publicReason, extra = {}) {
-  return Object.assign(new Error(message), { publicReason }, extra);
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const privateDetails = new WeakMap();
+
+export function outboundError(message, publicReason) {
+  return Object.assign(new Error(message), { publicReason });
+}
+
+/** Command stderr for a failed send. Write it only to the private failure record. */
+export function privateErrorDetail(err) {
+  return privateDetails.get(err) ?? "";
 }
 
 /** A reason that never contains the recipient, message body, media reference or command line. */
@@ -26,10 +36,9 @@ export function transportError(command, err) {
   else if (typeof err?.code === "string" && /^[A-Z][A-Z0-9_]*$/.test(err.code)) reason = `${name} could not run (${err.code})`;
   else if (err?.signal) reason = `${name} was stopped by ${err.signal}`;
   else reason = `${name} failed`;
-  return outboundError(`termux-sms-channel: ${reason}`, reason, {
-    code: err?.code,
-    privateDetail: String(err?.stderr ?? "").trim().slice(0, 2000),
-  });
+  const safe = outboundError(`termux-sms-channel: ${reason}`, reason);
+  privateDetails.set(safe, String(err?.stderr ?? "").trim().slice(0, 2000));
+  return safe;
 }
 
 /** Label a media reference without its directory, query, credentials or inline data. */
@@ -44,6 +53,13 @@ export function describeMediaRef(ref) {
     }
   }
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(s)?.[1]?.toLowerCase();
-  if (scheme && scheme !== "file") return `${scheme}:[redacted]`;
-  return s.split("/").pop() || "[empty]";
+  if (scheme === "file") {
+    try {
+      return path.basename(fileURLToPath(s)) || "[empty]";
+    } catch {
+      return "[invalid file URL]";
+    }
+  }
+  if (scheme) return `${scheme}:[redacted]`;
+  return path.basename(s) || "[empty]";
 }

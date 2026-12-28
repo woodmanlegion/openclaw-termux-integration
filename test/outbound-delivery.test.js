@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { inspect } from "node:util";
 import { describeDeliveryError, describeMediaRef, transportError } from "../dist/delivery-errors.js";
 import { sendMms, sendSms } from "../dist/outbound.js";
 import {
@@ -137,6 +138,9 @@ test("a failed send command does not put the recipient, body or target in the er
 
   await assert.rejects(sendSms(TO, "private words", { smsCfg: sshCfg }), (err) => {
     assert.equal(err.message, "termux-sms-channel: ssh exited with code 7");
+    // Loggers may serialize the whole error, not just its message.
+    const serialized = inspect(err, { depth: null, showHidden: true }) + JSON.stringify(err);
+    assert.doesNotMatch(serialized, /private words|15550000000|phone\.example/);
     return true;
   });
   const options = {
@@ -149,7 +153,7 @@ test("a failed send command does not put the recipient, body or target in the er
     ...options,
     replyTo: TO,
     payload: { text: "private words" },
-    logEntry: (e) => e.type === "outbound_failed" && output.push(JSON.stringify(e)),
+    logEntry: (e) => output.push(JSON.stringify(e)),
     failureDir,
   });
   await retryFailedOutboundReplies({ ...options, dir: failureDir });
@@ -158,10 +162,23 @@ test("a failed send command does not put the recipient, body or target in the er
 
   const shown = output.join("\n");
   assert.match(shown, /ssh exited with code 7/);
+  assert.match(shown, /\[SMS not delivered: ssh exited with code 7\]/);
   assert.match(shown, /not valid JSON/);
   assert.doesNotMatch(shown, /private words|15550000000|phone\.example/);
   // Command stderr is kept for debugging, in the private record only.
   assert.match(JSON.parse(fs.readFileSync(result.failures[0].filePath, "utf8")).error, /stderr:/);
+});
+
+test("a sent reply still shows its text in the viewer", async () => {
+  const events = [];
+  await deliverOutboundReply({
+    replyTo: TO,
+    payload: { text: "hello" },
+    sendSmsFn: async () => {},
+    sendMmsFn: async () => {},
+    logEntry: (e) => events.push(e),
+  });
+  assert.deepEqual(events.map((e) => [e.type, e.text]), [["outbound", "hello"]]);
 });
 
 test("delivery error and media descriptions are safe for unknown input", () => {
@@ -174,6 +191,8 @@ test("delivery error and media descriptions are safe for unknown input", () => {
     "tsms-send could not run (ENOENT)"
   );
   assert.equal(describeMediaRef("file:///data/private/photo.jpg"), "photo.jpg");
+  assert.equal(describeMediaRef("file:///tmp/photo.jpg?token=private#detail"), "photo.jpg");
+  assert.equal(describeMediaRef("file://remote-host/x?token=private"), "[invalid file URL]");
   assert.equal(describeMediaRef("data:image/png;base64,AAAA"), "data:[redacted]");
   assert.equal(describeMediaRef("https://"), "[invalid remote URL]");
 });
