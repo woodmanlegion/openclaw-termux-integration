@@ -1,7 +1,7 @@
 import { createChatChannelPlugin, createChannelPluginBase } from "openclaw/plugin-sdk/channel-core";
 import { createTopLevelChannelConfigBase } from "openclaw/plugin-sdk/channel-config-helpers";
 import { sendSms, sendMms, hasLocalTsmsSend, resolveChannelTransport } from "./outbound.js";
-import { resolveLocalMediaPath } from "./reply-delivery.js";
+import { sendMediaWithCaption } from "./reply-delivery.js";
 import { getSmsRuntimeOptional } from "./runtime-setter.js";
 
 const smsConfig = createTopLevelChannelConfigBase({
@@ -107,13 +107,20 @@ export const smsPlugin = createChatChannelPlugin({
         const activeCfg = cfg ?? getSmsRuntimeOptional()?.config?.current?.() ?? {};
         const smsCfg = activeCfg?.channels?.["termux-sms-channel"] ?? {};
         const pluginCfg = activeCfg?.plugins?.entries?.["openclaw-termux-integration"]?.config ?? {};
-        const localPath = resolveLocalMediaPath(mediaUrl);
-        await sendMms(target, localPath, { tag: "message-tool", smsCfg, pluginCfg });
-        const caption = String(text ?? "").trim();
-        if (caption) {
-          await sendSms(target, caption, { tag: "message-tool", smsCfg });
-        }
-        return { messageId: "mms-" + Date.now(), chatId: target };
+        const { captionFailure } = await sendMediaWithCaption({
+          to: target,
+          mediaUrl,
+          caption: text,
+          smsCfg,
+          pluginCfg,
+          sendSmsFn: sendSms,
+          sendMmsFn: sendMms,
+        });
+        return {
+          messageId: "mms-" + Date.now(),
+          chatId: target,
+          ...(captionFailure ? { meta: { captionFailed: true } } : {}),
+        };
       },
     },
     gateway: {
